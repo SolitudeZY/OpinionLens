@@ -129,7 +129,7 @@ def _build_trend(stats: Dict[str, Any]) -> Dict[str, str]:
         f"{_join(peak_platforms) or '无平台数据'}）。窗口内 {active_days} 天有新增发布、{zero_days} 天无发布，"
         f"活跃平台为 {_join(active_platforms) or '无'}。"
         + (
-            "样本整体以历史存量内容为主，趋势图反映的是近期发布节奏，不代表本周全量讨论量；"
+            "样本整体以历史存量内容为主，趋势图反映的是近期发布节奏，不代表本期全量讨论量；"
             "生产环境启用采集时间窗（MediaCrawler 时间过滤）后，该图即为自然周 7 天走势。"
             if share < 0.5
             else "趋势图与全量样本口径基本一致，可直接用于判断周内传播节奏。"

@@ -16,7 +16,8 @@ compute_stats.py — 确定性统计计算（本流水线唯一的“数字来�
   3) risk          风险等级（规则：负面占比阈值 + 重点负面事件数）
   4) platform_ranking  重点平台声量排名（内容+评论）
   5) trend         趋势窗口内「按天 × 平台」声量（内容+评论）
-  6) negative_events / positive_events  Top 事件（含摘要、链接、互动量、热度分）
+  6) negative_events / positive_events  Top 事件（含摘要、链接、互动量、热度分）；
+     对应情感内容为空时用中性内容兜底（fallback=true + fallback_reason），兜底样本不参与风险判定
   7) keywords      热词 TopN（jieba 分词 + 停用词，确定性）
   8) comments      评论量统计、评论情感、高赞评论
   9) data_quality  数据质量与样本相关性
@@ -35,7 +36,7 @@ import os
 import re
 import sys
 from datetime import datetime, timedelta
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from excel_loader import (
     PIPELINE_VERSION,
@@ -106,6 +107,16 @@ RELATED_KEYWORDS_TOP_N = 15
 EVENTS_TOP_N = 5
 SAMPLES_TOP_N = 5
 COMMENTS_TOP_N = 5
+
+# 「重点负面/正面舆情」两节的兜底：对应情感内容为空时，用中性内容「矮子里挑高的」，
+# 按热度分/互动量降序取前 N 条，并在事件与 event_selection 上标记 fallback。
+# 兜底样本只影响这两节的展示，不参与负面占比 / 风险等级计算。
+FALLBACK_TOP_N = 3
+FALLBACK_STATUS = "中性样本"
+FALLBACK_TAG_PREFIX = "【中性样本】"
+FALLBACK_BASIS = "按互动量入选，不参与负面占比与风险等级判定"
+FALLBACK_REASON_NEGATIVE = "窗口内无负面内容，按互动量列中性样本"
+FALLBACK_REASON_POSITIVE = "窗口内无正面内容，按互动量列中性样本"
 
 _WEEKDAY_CN = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
 
@@ -276,9 +287,46 @@ def _heat_scores(contents: List[Dict[str, Any]], collected_at: datetime) -> None
         item["heat_rank"] = rank
 
 
+def _neutral_fallback_contents(
+    contents: Sequence[Dict[str, Any]],
+    *,
+    limit: int = FALLBACK_TOP_N,
+    exclude_ids: Optional[Set[str]] = None,
+) -> List[Dict[str, Any]]:
+    """中性内容按「热度分 → 互动量」降序取前 ``limit`` 条（「矮子里挑高的」兜底样本）。
+
+    ``exclude_ids``：另一侧已占用的样本，避免负面/正面两节展示同一条内容；
+    中性样本不足时允许重复，优先保证两节表格都有行可看。
+    """
+    pool = [x for x in contents if x.get("sentiment") == "neutral"]
+    ranked = sorted(
+        pool,
+        key=lambda x: (
+            -float(x.get("heat_score") or 0),
+            -float(x.get("engagement") or 0),
+            x.get("platform") or "",
+            x.get("content_id") or "",
+        ),
+    )
+    skip = exclude_ids or set()
+    picked = [x for x in ranked if x.get("content_id") not in skip][:limit]
+    if not picked:
+        picked = ranked[:limit]
+    return picked
+
+
 def _event_payload(item: Dict[str, Any], rank: int, comments_by_content: Dict[str, List[Dict[str, Any]]],
-                   collected_at: datetime) -> Dict[str, Any]:
-    """把一条内容转成报告用的“事件”结构（含链接、互动、热度、处理状态占位）。"""
+                   collected_at: datetime, *, prefix: str = "", fallback: bool = False,
+                   fallback_reason: str = "") -> Dict[str, Any]:
+    """把一条内容转成报告用的“事件”结构（含链接、互动、热度、处理状态占位）。
+
+    ``prefix``：event_id 前缀（NEG / POS）。默认按情感推导；中性兜底样本必须显式传入，
+    否则会被写成 POS-xx 与正面事件撞号（stats.schema.json 只允许 NEG/POS + 两位序号）。
+
+    ``fallback``：「重点负面/正面舆情」两节在对应情感为空时的中性兜底行。
+    兜底行统一按「历史存量」标记（handling_code=archived），使叙述层不会把它当成
+    「近期新增负面」；同时清掉 entity_risk，避免被误标成「主体甄别」。
+    """
     linked_comments = comments_by_content.get(item["content_id"], [])
     recent_negative_comments = [
         c for c in linked_comments
@@ -297,12 +345,20 @@ def _event_payload(item: Dict[str, Any], rank: int, comments_by_content: Dict[st
     entity_risk = detect_entity_risk(item.get("text", "") or item.get("title", ""))
     brand_ctx = brand_context_of(item)
     brand_hits = match_brand_terms((item.get("text", "") or "") + (item.get("title", "") or ""))
+    summary = item.get("summary", "")
+    if fallback:
+        handling_status, handling_code = FALLBACK_STATUS, "archived"
+        handling_basis = FALLBACK_BASIS
+        entity_risk = None
+        # 给模板一个可识别的文本标记（模板 JS 会把它换成「中性样本」小标签）
+        if not str(summary).startswith(FALLBACK_TAG_PREFIX):
+            summary = f"{FALLBACK_TAG_PREFIX}{summary}"
     return {
-        "event_id": f"{'NEG' if item['sentiment'] == 'negative' else 'POS'}-{rank:02d}",
+        "event_id": f"{(prefix or ('NEG' if item['sentiment'] == 'negative' else 'POS'))}-{rank:02d}",
         "rank": rank,
         "platform": item["platform"],
         "title": item.get("title") or item.get("summary", "")[:30],
-        "summary": item.get("summary", ""),
+        "summary": summary,
         "url": item.get("url", ""),
         "author": item.get("author", ""),
         "published_at": item["published_at"],
@@ -313,6 +369,8 @@ def _event_payload(item: Dict[str, Any], rank: int, comments_by_content: Dict[st
         "heat_score": item.get("heat_score", 0.0),
         "heat_rank": item.get("heat_rank"),
         "days_old": item.get("days_old", 0),
+        "fallback": bool(fallback),
+        "fallback_reason": str(fallback_reason or "") if fallback else "",
         "brand_match": bool(brand_hits),
         "brand_terms": brand_hits,
         "brand_context": brand_ctx["context"],
@@ -339,7 +397,7 @@ def compute_stats(
     *,
     report_date: str,
     brand: str = "示例科技",
-    title: str = "示例科技舆情监测周报",
+    title: str = "示例科技舆情监测报告",
     mode: str = "snapshot",
     period_start: Optional[str] = None,
     period_end: Optional[str] = None,
@@ -577,14 +635,58 @@ def compute_stats(
         )
         positive_ranked = positive_ranked + rest
     positive_items = positive_ranked[:EVENTS_TOP_N]
+    # ---- 5b) 「重点负面/正面舆情」兜底：对应情感为空时用中性样本（矮子里挑高的）----
+    negative_fallback_reason = ""
+    positive_fallback_reason = ""
+    neutral_pool_size = sum(1 for x in contents if x["sentiment"] == "neutral")
+    if not negative_items:
+        fallback_items = _neutral_fallback_contents(contents, limit=FALLBACK_TOP_N)
+        if fallback_items:
+            negative_items = fallback_items
+            negative_fallback_reason = FALLBACK_REASON_NEGATIVE
+    if not positive_items:
+        used_ids = {
+            item["content_id"] for item in negative_items
+        } if negative_fallback_reason else set()
+        fallback_items = _neutral_fallback_contents(
+            contents, limit=FALLBACK_TOP_N, exclude_ids=used_ids
+        )
+        if fallback_items:
+            positive_items = fallback_items
+            positive_fallback_reason = FALLBACK_REASON_POSITIVE
     negative_events = [
-        _event_payload(item, idx + 1, comments_by_content, collected_at)
+        _event_payload(
+            item, idx + 1, comments_by_content, collected_at,
+            prefix="NEG", fallback=bool(negative_fallback_reason),
+            fallback_reason=negative_fallback_reason,
+        )
         for idx, item in enumerate(negative_items)
     ]
     positive_events = [
-        _event_payload(item, idx + 1, comments_by_content, collected_at)
+        _event_payload(
+            item, idx + 1, comments_by_content, collected_at,
+            prefix="POS", fallback=bool(positive_fallback_reason),
+            fallback_reason=positive_fallback_reason,
+        )
         for idx, item in enumerate(positive_items)
     ]
+    event_selection = {
+        "negative": {
+            "fallback": bool(negative_fallback_reason),
+            "fallback_reason": negative_fallback_reason,
+            "shown": len(negative_events),
+        },
+        "positive": {
+            "fallback": bool(positive_fallback_reason),
+            "fallback_reason": positive_fallback_reason,
+            "shown": len(positive_events),
+        },
+        "neutral_pool": neutral_pool_size,
+        "rule": (
+            f"对应情感内容为空时，用中性内容按热度分/互动量降序取前 {FALLBACK_TOP_N} 条兜底，"
+            "并在模板中标注「中性样本」；兜底样本不参与负面占比与风险等级计算。"
+        ),
+    }
 
     # ---- 6) 热词 ----
     keywords = _extract_keywords(contents, collected_at)
@@ -677,6 +779,7 @@ def compute_stats(
                 "published_date": event["published_date"],
                 "heat_score": event["heat_score"],
                 "handling_status": event["handling_status"],
+                "fallback": event.get("fallback", False),
             }
             for event in negative_events[:SAMPLES_TOP_N]
         ],
@@ -697,6 +800,7 @@ def compute_stats(
                 "summary": event["summary"][:160],
                 "published_date": event["published_date"],
                 "heat_score": event["heat_score"],
+                "fallback": event.get("fallback", False),
             }
             for event in positive_events[:SAMPLES_TOP_N]
         ],
@@ -747,6 +851,7 @@ def compute_stats(
         "trend": trend,
         "negative_events": negative_events,
         "positive_events": positive_events,
+        "event_selection": event_selection,
         "keywords": keywords,
         "comments": comments_stats,
         "data_quality": data_quality,
@@ -799,7 +904,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--out", default="", help="stats JSON 输出路径（默认打印到 stdout）")
     parser.add_argument("--report-date", default=datetime.now().strftime("%Y-%m-%d"), help="报告日期 YYYY-MM-DD")
     parser.add_argument("--brand", default="示例科技", help="品牌名")
-    parser.add_argument("--title", default="示例科技舆情监测周报", help="报告标题")
+    parser.add_argument("--title", default="示例科技舆情监测报告", help="报告标题")
     parser.add_argument("--mode", default="snapshot", choices=["snapshot", "period"], help="统计口径")
     parser.add_argument("--period-start", default=None, help="period 模式开始日期 YYYY-MM-DD")
     parser.add_argument("--period-end", default=None, help="period 模式结束日期 YYYY-MM-DD")

@@ -955,6 +955,64 @@ def test_keyword_relax(tmp_dir: str) -> None:
 
 
 # ---------------------------------------------------------------------------
+# 2e) 时间窗口不设上限 + 「周报」→「报告」命名
+# ---------------------------------------------------------------------------
+def test_window_and_naming(media_db: str) -> None:
+    """时间窗口只校验起止顺序；默认标题从「周报」改为「报告」（历史报告不改写）。"""
+    section("2e) 时间窗口不设上限 + 报告命名")
+    from engine_runner import ServiceError
+    from report_manager import ReportManager, _default_title
+
+    # 1) 3 年窗口：旧实现 MAX_WINDOW_DAYS=366 会直接 400
+    start, end = ReportManager._parse_window(
+        None, {"window_start": "2024-01-01", "window_end": "2026-12-01"}
+    )
+    check("3 年窗口不再被拦（2024-01-01~2026-12-01）",
+          (start, end) == ("2024-01-01", "2026-12-01"), f"{start}~{end}")
+
+    # 2) 起止顺序与日期合法性仍然校验
+    try:
+        ReportManager._parse_window(None, {"window_start": "2026-12-01", "window_end": "2024-01-01"})
+        check("start > end 仍然报 INVALID_PARAMS(400)", False, "未抛错")
+    except ServiceError as exc:
+        check("start > end 仍然报 INVALID_PARAMS(400)",
+              exc.code == "INVALID_PARAMS" and exc.status_code == 400, f"{exc.code}/{exc.status_code}")
+    # 3) 缺 window_start 时仍按默认 7 天
+    start2, end2 = ReportManager._parse_window(None, {"window_end": "2026-12-01"})
+    check("缺 window_start 时默认最近 7 天",
+          (start2, end2) == ("2026-11-25", "2026-12-01"), f"{start2}~{end2}")
+
+    # 4) 默认标题：关键词 + 「舆情监测报告」
+    check("默认标题 = <关键词>舆情监测报告",
+          _default_title({"keywords": ["德科外企"]}) == "德科外企舆情监测报告",
+          _default_title({"keywords": ["德科外企"]}))
+    check("无关键词时默认标题 = 舆情监测报告", _default_title({}) == "舆情监测报告", _default_title({}))
+
+    # 5) 长窗口跑通数据包 + 趋势图 90 天口径写清楚（数据窗口不受限）
+    with tempfile.TemporaryDirectory(prefix="rd_window_") as tmp_dir:
+        package = build_report_package(
+            media_db, "2024-01-01", "2026-12-01", KEYWORDS, DEFAULT_PLATFORMS, None,
+            app_db_path=os.path.join(tmp_dir, "app.db"), report_date="2026-12-01",
+        )
+    # fixture 里 x3（2026-11-10）在旧的 11-03~11-09 窗口外、在 3 年窗口内，所以是 9 内容 / 7 评论
+    check("3 年窗口能返回 counts（9 内容 / 7 评论，含 x3 及其评论）",
+          package["counts"]["content"] == 9 and package["counts"]["comments"] == 7,
+          json.dumps(package["counts"], ensure_ascii=False))
+    trend_note = str((package["stats"].get("trend") or {}).get("note") or "")
+    check("stats.trend.note 说明趋势图仅展示最近 90 天",
+          "趋势图仅展示最近 90 天" in trend_note and "1066 天" in trend_note, trend_note)
+    check("report.trend_window.note 同样写明口径",
+          "趋势图仅展示最近 90 天" in str(
+              ((package["stats"].get("report") or {}).get("trend_window") or {}).get("note") or ""),
+          str(((package["stats"].get("report") or {}).get("trend_window") or {}).get("note")))
+    check("数据包默认标题已去「周报」",
+          package["report"]["title"] == "示例科技舆情监测报告", package["report"]["title"])
+    check("趋势图天数仍按 90 天聚合（窗口 1066 天不画折线）",
+          len(package["stats"]["trend"]["days"]) == 90,
+          str(len(package["stats"]["trend"]["days"])))
+
+
+# ---------------------------------------------------------------------------
 # main
 # ---------------------------------------------------------------------------
 def main() -> int:
@@ -974,6 +1032,7 @@ def main() -> int:
         test_dataset_loading(media_db)
         test_keyword_word_order(media_db)
         test_keyword_relax(tmp_dir)
+        test_window_and_naming(media_db)
         test_no_data_message()
         test_package_and_sentiment(media_db, app_db)
         test_empty_and_edge(media_db)

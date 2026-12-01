@@ -20,7 +20,7 @@ from typing_utils import as_dict, as_list
 
 LOCAL_TEMPLATE_VERSION = "local-template@v1"
 LOCAL_NARRATIVE_GENERATED_BY = "local-template"
-DEFAULT_TITLE = "舆情监测周报"
+DEFAULT_TITLE = "舆情监测报告"
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 

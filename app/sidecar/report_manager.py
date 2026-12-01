@@ -67,7 +67,12 @@ CONTENT_TABLES: List[str] = [
     "zhihu_content",
 ]
 DEFAULT_WINDOW_DAYS = 7
-MAX_WINDOW_DAYS = 366
+# 时间窗口**不设上限**（2026-12-01）：只校验 start<=end 与日期合法。
+# 理由：①数据层本来就按窗口过滤，读表成本与窗口长度无关（`report_dataset` 一次 SELECT 全表）；
+#      ②趋势图另有限制（`report_package` 里按天聚合最多 90 天，超出部分折叠成 note），
+#      不会因为窗口变长而画出十年折线；③历史库跨度不可预知，任何硬上限（曾经是 366 天）
+#      都会误伤「看全量/两三年对比」的需求，而且报错文案还得向用户解释一个拍脑袋的数字。
+# 想收紧时请先加调用方限制（例如前端提示），不要在这层静默截断用户选择的窗口。
 MAX_VERSIONS = 10
 REPORT_ID_PREFIX = "rp_"
 LOCAL_FALLBACK_SOURCE = "local-template"
@@ -76,11 +81,14 @@ _KEYWORD_SPLIT_RE = re.compile(r"[,，、;；\s|]+")
 
 
 def _default_title(task: Dict[str, Any]) -> str:
-    """历史报告标题兜底：从关键词推导，避免 UI 显示 “—”。"""
+    """历史报告标题兜底：从关键词推导，避免 UI 显示 “—”。
+
+    只用于**新建**报告与「历史任务缺标题」的展示兜底；已入库的报告标题原样保留，不改写。
+    """
     keywords = [str(item).strip() for item in (task.get("keywords") or []) if str(item).strip()]
     if keywords:
-        return f"{keywords[0]}舆情监测周报"
-    return "舆情监测周报"
+        return f"{keywords[0]}舆情监测报告"
+    return "舆情监测报告"
 
 
 def _error_text(error: Any) -> str:
@@ -1291,10 +1299,8 @@ class ReportManager:
                 f"window_start（{start.isoformat()}）不能晚于 window_end（{end.isoformat()}）",
                 400,
             )
-        if (end - start).days + 1 > MAX_WINDOW_DAYS:
-            raise ServiceError(
-                "INVALID_PARAMS", f"时间窗口不能超过 {MAX_WINDOW_DAYS} 天", 400
-            )
+        # 不限制跨度（见文件头 DEFAULT_WINDOW_DAYS 附近的说明）：只校验起止顺序与日期合法性。
+        # 趋势图由 report_package 按 90 天聚合，长窗口不会画成十年折线。
         return start.isoformat(), end.isoformat()
 
     def _parse_keywords(self, value: Any) -> List[str]:

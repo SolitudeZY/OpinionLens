@@ -38,13 +38,13 @@ SECTION_IDS = [
     "section-suggestions",
 ]
 SECTION_TITLES = [
-    "一、本周舆情总览",
+    "一、本期舆情总览",
     "二、声量趋势分析",
     "三、情感比例分布",
-    "四、重点负面舆情事件及处理进度",
+    "四、本期重点负面舆情事件及处理进度",
     "五、重点平台声量排名",
-    "六、本周重点正面舆情",
-    "七、下周关注重点与建议",
+    "六、本期重点正面舆情",
+    "七、下一步关注重点与建议",
 ]
 
 _BADGE_CLASS = {"archived": "badge watch", "watch": "badge doing", "pending": "badge pending"}

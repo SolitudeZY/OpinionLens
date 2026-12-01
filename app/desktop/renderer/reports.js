@@ -1,5 +1,5 @@
 /* ==========================================================================
-   页面：报告中心（生成周报 / 生成进度轮询 / 报告详情与历史 / 修订）
+   页面：报告中心（生成报告 / 生成进度轮询 / 报告详情与历史 / 修订）
    真实接口：/api/reports*（契约见 app/CONTRACT.md）
    ========================================================================== */
 (function () {
@@ -321,7 +321,7 @@
 
   function reportName(report) {
     var win = reportWindow(report && report.meta);
-    return '舆情监测周报' + (win !== '—' ? ' · ' + win : '');
+    return '舆情监测报告' + (win !== '—' ? ' · ' + win : '');
   }
   function canOpenReport(report) {
     return !!report && !!report.file_path && (report.status === 'completed' || report.status === 'degraded');
@@ -385,7 +385,7 @@
   /* ------------------------------------------------------------ 页面布局 */
   function reportTabsHtml() {
     var tabs = [
-      { id: 'generate', label: '生成周报' },
+      { id: 'generate', label: '生成报告' },
       { id: 'history', label: '报告历史' }
     ];
     var current = state.tab || 'generate';
@@ -423,7 +423,7 @@
           '<div class="reports-left">' +
             '<section class="card report-form" id="report-form-card">' +
               '<div class="card-head"><div class="card-title">' + FS.icon('report') +
-                '生成周报<span class="sub">模型 API · AI 叙述 · 本地模板兜底</span></div>' +
+                '生成报告<span class="sub">模型 API · AI 叙述 · 本地模板兜底</span></div>' +
                 '<span class="tag tag-muted">' + (FS.previewMode ? '静态预览' : 'HTML') + '</span></div>' +
               '<div class="card-body" id="report-form-body"></div>' +
             '</section>' +
@@ -457,7 +457,7 @@
           '<div class="field"><label class="field-label" for="report-end">结束日期</label>' +
             '<input class="input" type="text" id="report-end" data-field="end" readonly aria-describedby="report-date-hint" placeholder="请选择结束日期" autocomplete="off" value="' + FS.escape(f.end) + '"></div>' +
         '</div>' +
-        '<div class="field-hint" id="report-date-hint">默认最近 7 天；开始日期不能晚于结束日期。</div>' +
+        '<div class="field-hint" id="report-date-hint">默认最近 7 天；开始日期不能晚于结束日期，跨度不限（长窗口时趋势图只展示最近 90 天）。</div>' +
         '<div class="field">' +
           '<div class="field-label" id="report-kw-label"><span>关键词</span><span class="optional" id="report-kw-count"></span></div>' +
           '<div class="report-keyword-picker" id="report-keyword-picker" role="group" aria-labelledby="report-kw-label"></div>' +
@@ -489,7 +489,7 @@
           '</div>' +
           '<div class="field-hint">默认全选所有平台。</div>' +
         '</div>' +
-        '<button class="btn btn-primary btn-block" data-act="generate-report" id="btn-generate-report">' + FS.icon('play') + '生成周报</button>' +
+        '<button class="btn btn-primary btn-block" data-act="generate-report" id="btn-generate-report">' + FS.icon('play') + '生成报告</button>' +
         '<div class="field-hint report-form-hint" id="report-form-hint" role="status" aria-live="polite"></div>' +
         '<div class="field-hint report-history-count">历史报告：' + reportCount + ' 份</div>' +
       '</div>';
@@ -703,14 +703,14 @@
       btn.innerHTML = '<span class="spinner"></span>生成中…';
     } else {
       btn.disabled = reasons.length > 0;
-      btn.innerHTML = FS.icon('play') + (disconnected ? '生成周报（本地模板）' : '生成周报');
-      btn.title = disconnected ? '模型 API 未配置/未连接：将使用本地模板生成（无 AI 叙述）' : '生成舆情周报';
+      btn.innerHTML = FS.icon('play') + (disconnected ? '生成报告（本地模板）' : '生成报告');
+      btn.title = disconnected ? '模型 API 未配置/未连接：将使用本地模板生成（无 AI 叙述）' : '生成舆情报告';
     }
     var hint = viewEl.querySelector('#report-form-hint');
     if (hint) {
       if (reasons.length) hint.innerHTML = '<span class="is-warn">' + FS.escape(reasons[0]) + '</span>';
       else if (disconnected) hint.innerHTML = '<span class="is-warn">模型 API 未连接：本次将使用本地模板生成，AI 叙述不可用。</span>';
-      else hint.textContent = '将基于本机数据库生成 HTML 周报；完成后可在浏览器打开或提交修订。';
+      else hint.textContent = '将基于本机数据库生成 HTML 报告；完成后可在浏览器打开或提交修订。';
     }
     /* 字段级可访问性：起止日期 */
     var badDate = dateInvalid();
@@ -753,8 +753,8 @@
       return;
     }
     if (!state.reports.length) {
-      box.innerHTML = '<div class="empty" style="padding:22px 14px"><div class="empty-ic">' + FS.icon('report') + '</div><b>暂无报告</b><p>生成第一份周报后会出现在这里。</p>' +
-        '<button class="btn btn-sm btn-primary" data-act="focus-generate">' + FS.icon('play') + '生成第一份周报</button></div>';
+      box.innerHTML = '<div class="empty" style="padding:22px 14px"><div class="empty-ic">' + FS.icon('report') + '</div><b>暂无报告</b><p>生成第一份报告后会出现在这里。</p>' +
+        '<button class="btn btn-sm btn-primary" data-act="focus-generate">' + FS.icon('play') + '生成第一份报告</button></div>';
       return;
     }
     var list = state.reports.slice().sort(function (a, b) {
@@ -795,9 +795,9 @@
     if (!state.report) {
       box.innerHTML = '<div class="card report-empty"><div class="empty" style="padding:48px 26px">' +
         '<div class="empty-ic">' + FS.icon('report') + '</div>' +
-        '<b>生成或选择一份周报</b>' +
-        '<p>设置时间窗口、关键词和平台后点击「生成周报」；生成过程可查看阶段与进度。完成后可在这里预览报告信息、在浏览器打开 HTML 或提交修订。</p>' +
-        '<button class="btn btn-primary" data-act="focus-generate">' + FS.icon('play') + '生成第一份周报</button>' +
+        '<b>生成或选择一份报告</b>' +
+        '<p>设置时间窗口、关键词和平台后点击「生成报告」；生成过程可查看阶段与进度。完成后可在这里预览报告信息、在浏览器打开 HTML 或提交修订。</p>' +
+        '<button class="btn btn-primary" data-act="focus-generate">' + FS.icon('play') + '生成第一份报告</button>' +
         '</div></div>';
       return;
     }
@@ -911,7 +911,7 @@
       '<div class="progress report-progress"><div class="progress-bar is-accent" style="width:' + pct + '%"></div></div>' +
       '<div class="report-progress-note">' + (queued
         ? '本地服务正在准备报告数据，稍后自动开始；页面每 1.5 秒刷新一次状态。'
-        : '正在生成 HTML 周报（阶段：' + FS.escape(stage) + '），请保持应用开启；完成后可预览/打开/修订。') + '</div>' +
+        : '正在生成 HTML 报告（阶段：' + FS.escape(stage) + '），请保持应用开启；完成后可预览/打开/修订。') + '</div>' +
       '<div class="report-progress-meta">' +
         '<span>时间窗口：' + FS.escape(reportWindow(r.meta)) + '</span>' +
         '<span>关键词：' + FS.escape(keywordsText(r.meta)) + '</span>' +
@@ -945,7 +945,7 @@
     '</div>' +
     '<div class="report-html-card">' +
       '<div class="report-cover">' +
-        '<div class="report-cover-kicker">舆见周报</div>' +
+        '<div class="report-cover-kicker">舆见报告</div>' +
         '<div class="report-cover-title">' + FS.escape(reportWindow(r.meta)) + '</div>' +
         '<div class="report-cover-meta">' + FS.escape(countsText(r.meta && r.meta.counts)) + ' · ' +
           FS.escape(platformsText(r.meta)) + ' · ' + FS.escape(generationMode(r.meta, r.status)) + '</div>' +
@@ -1107,8 +1107,8 @@
         loadReports(true);
         if (!wasTerminal && prevStatus !== state.report.status) {
           var st = state.report.status;
-          if (st === 'completed') FS.toast({ tone: 'success', title: '周报已生成', text: '可在「在浏览器打开」中查看 HTML，或继续修订。' });
-          else if (st === 'degraded') FS.toast({ tone: 'warn', title: isLocalTemplate(state.report) ? '周报已生成（本地模板）' : '周报已生成（AI 叙述降级）', text: '可在浏览器打开查看。' });
+          if (st === 'completed') FS.toast({ tone: 'success', title: '报告已生成', text: '可在「在浏览器打开」中查看 HTML，或继续修订。' });
+          else if (st === 'degraded') FS.toast({ tone: 'warn', title: isLocalTemplate(state.report) ? '报告已生成（本地模板）' : '报告已生成（AI 叙述降级）', text: '可在浏览器打开查看。' });
           else if (st === 'failed') FS.toast({ tone: 'error', title: errorCode(state.report) === 'REPORT_NO_DATA' ? '未生成报告：没有匹配数据' : '报告生成失败', text: errorText(state.report) });
           else if (st === 'cancelled') FS.toast({ tone: 'info', title: '报告生成已取消', text: '可重新发起生成。' });
         }
@@ -1163,7 +1163,7 @@
   function selectReport(reportId) {
     if (!reportId) return;
     var needLoad = reportId !== state.selectedId || !state.report;
-    /* 任何入口（含历史列表里已选中的报告）都必须切到「生成周报」tab 并渲染详情 */
+    /* 任何入口（含历史列表里已选中的报告）都必须切到「生成报告」tab 并渲染详情 */
     if (state.tab !== 'generate' || !viewEl.querySelector('#report-detail')) {
       state.tab = 'generate';
       renderPage();
@@ -1278,7 +1278,7 @@
       renderForm();
       updateFormState();
       schedulePoll(reportId, 800);
-      FS.toast({ tone: 'info', title: '已开始生成周报', text: '正在汇总本机数据；页面会自动刷新阶段与进度。' });
+      FS.toast({ tone: 'info', title: '已开始生成报告', text: '正在汇总本机数据；页面会自动刷新阶段与进度。' });
       loadReports(true);
     } catch (err) {
       state.generating = false;
@@ -1287,7 +1287,7 @@
       state.detailError = '';
       renderForm();
       renderDetail();
-      FS.toast({ tone: 'error', title: '生成周报失败', text: FS.errText(err, '生成周报失败') });
+      FS.toast({ tone: 'error', title: '生成报告失败', text: FS.errText(err, '生成报告失败') });
     }
   }
 
@@ -1296,8 +1296,8 @@
     if (!report || !report.report_id || state.cancelling) return;
     var reportId = report.report_id;
     FS.confirm({
-      title: '取消生成周报',
-      text: '确定取消当前周报生成？已取消的任务不会产生新的 HTML 报告，之后可以重新生成。',
+      title: '取消生成报告',
+      text: '确定取消当前报告生成？已取消的任务不会产生新的 HTML 报告，之后可以重新生成。',
       confirmText: '取消生成',
       danger: true,
       onConfirm: function () {

@@ -181,6 +181,32 @@
   .src-link { color: #0f766e; text-decoration: none; font-size: 12px; border-bottom: 1px dashed #8fd3c8; white-space: nowrap; }
   .src-link:hover { color: #0b5d56; }
   .table-note { font-size: 12px; color: #7c8c88; margin: -6px 0 12px; }
+  /* 「重点」两节的中性兜底样本：事件名后的小标签 + 说明段落 */
+  .fallback-tag {
+    display: inline-block;
+    margin-left: 6px;
+    padding: 1px 7px;
+    border: 1px solid #cbd5e1;
+    border-radius: 999px;
+    background: #f1f5f9;
+    color: #475569;
+    font-size: 11px;
+    font-weight: 500;
+    line-height: 1.5;
+    vertical-align: 1px;
+    white-space: nowrap;
+  }
+  .fallback-note {
+    margin: -4px 0 12px;
+    padding: 8px 12px;
+    border-left: 3px solid #94a3b8;
+    border-radius: 0 6px 6px 0;
+    background: #f6f9f8;
+    color: #5b6675;
+    font-size: 12px;
+    line-height: 1.7;
+  }
+  .fallback-note b { color: #334155; font-weight: 600; }
   /* ---------- 热词云 ---------- */
   .hotword-box {
     background: #f8faf9;
@@ -255,7 +281,7 @@
 
     <!-- ===================== 一、本期舆情总览 ===================== -->
     <section id="section-overview" data-section="overview">
-      <h2>一、本周舆情总览</h2>
+      <h2>一、本期舆情总览</h2>
       <div class="summary-cards" id="overview-cards">
 {{OVERVIEW_CARDS}}
       </div>
@@ -300,9 +326,9 @@
       <div class="insight" id="sentiment-insight"><b>情感解读：</b>{{SENTIMENT_INSIGHT}}</div>
     </section>
 
-    <!-- ===================== 四、重点负面舆情事件及处理进度 ===================== -->
+    <!-- ===================== 四、本期重点负面舆情事件及处理进度 ===================== -->
     <section id="section-negative" data-section="negative">
-      <h2>四、重点负面舆情事件及处理进度</h2>
+      <h2>四、本期重点负面舆情事件及处理进度</h2>
       <p class="ai-note" id="negative-intro">{{NEGATIVE_INTRO}}</p>
       <div class="table-wrap">
         <table id="negative-table">
@@ -354,9 +380,9 @@
       <div class="insight" id="platform-insight"><b>平台洞察：</b>{{PLATFORM_INSIGHT}}</div>
     </section>
 
-    <!-- ===================== 六、本周重点正面舆情 ===================== -->
+    <!-- ===================== 六、本期重点正面舆情 ===================== -->
     <section id="section-positive" data-section="positive">
-      <h2>六、本周重点正面舆情</h2>
+      <h2>六、本期重点正面舆情</h2>
       <p class="ai-note" id="positive-intro">{{POSITIVE_INTRO}}</p>
       <div class="table-wrap">
         <table id="positive-table">
@@ -377,9 +403,9 @@
       </div>
     </section>
 
-    <!-- ===================== 七、下周关注重点与建议 ===================== -->
+    <!-- ===================== 七、下一步关注重点与建议 ===================== -->
     <section id="section-suggestions" data-section="suggestions">
-      <h2>七、下周关注重点与建议</h2>
+      <h2>七、下一步关注重点与建议</h2>
 {{SUGGESTIONS}}
       <div class="insight muted" id="suggestions-note">{{SUGGESTIONS_NOTE}}</div>
     </section>
@@ -408,34 +434,70 @@ const reportData = {{REPORT_DATA_JSON}};
   Chart.defaults.font.family = FONT;
   Chart.defaults.color = '#4b5563';
 
-  var PALETTE = ['#0b5d56', '#0f766e', '#14b8a6', '#4fb3a6', '#8fd3c8', '#c3ebe5', '#d9f3ee', '#eef9f6'];
+  /* 平台柱配色：每个平台一个可区分色相（不再是青绿一把梭），柱体半透明、加圆角；
+     合计折线用近黑深色 + 单调插值 + 淡渐变填充，与柱状在颜色/形状上都能区分。 */
+  var PLATFORM_COLORS = ['#2563eb', '#f59e0b', '#10b981', '#ef4444', '#8b5cf6', '#06b6d4', '#84cc16'];
+  var TOTAL_LINE_COLOR = '#0f172a';
+  var TOTAL_LINE_LABEL = '全平台声量（合计）';
+
+  function withAlpha(hex, alpha) {
+    var raw = String(hex || '').replace('#', '');
+    if (raw.length === 3) {
+      raw = raw[0] + raw[0] + raw[1] + raw[1] + raw[2] + raw[2];
+    }
+    var num = parseInt(raw, 16);
+    if (!isFinite(num) || raw.length !== 6) return hex;
+    return 'rgba(' + ((num >> 16) & 255) + ',' + ((num >> 8) & 255) + ',' + (num & 255) + ',' + alpha + ')';
+  }
 
   // ============ 图表1：近 N 日声量趋势（平台堆叠柱 + 合计折线）============
+  var trendCanvas = document.getElementById('trendChart');
+  var trendFill = null;
+  if (trendCanvas && trendCanvas.getContext) {
+    var gradientCtx = trendCanvas.getContext('2d');
+    if (gradientCtx && gradientCtx.createLinearGradient) {
+      // 折线下方淡渐变：顶部微黑 → 底部透明，强调“合计”走势而不抢柱状
+      trendFill = gradientCtx.createLinearGradient(0, 0, 0, trendCanvas.height || 320);
+      trendFill.addColorStop(0, 'rgba(15,23,42,0.20)');
+      trendFill.addColorStop(0.55, 'rgba(15,23,42,0.06)');
+      trendFill.addColorStop(1, 'rgba(15,23,42,0.00)');
+    }
+  }
+
   var trendDatasets = reportData.trend.platforms.map(function (platform, idx) {
+    var color = PLATFORM_COLORS[idx % PLATFORM_COLORS.length];
     return {
       type: 'bar',
       label: platform,
       data: reportData.trend.series[platform] || [],
-      backgroundColor: PALETTE[idx % PALETTE.length],
+      backgroundColor: withAlpha(color, 0.75),
+      hoverBackgroundColor: withAlpha(color, 0.92),
+      borderColor: color,
       borderWidth: 0,
-      maxBarThickness: 26,
-      stack: 'volume'
+      borderRadius: 3,
+      maxBarThickness: 22,
+      pointStyle: 'rectRounded',
+      stack: 'volume',
+      order: 2
     };
   });
   trendDatasets.push({
     type: 'line',
-    label: '当日合计',
+    label: TOTAL_LINE_LABEL,
     data: reportData.trend.total,
-    borderColor: '#0f766e',
-    backgroundColor: 'rgba(15,118,110,0.10)',
-    borderWidth: 2,
-    pointRadius: 3,
-    pointBackgroundColor: '#0f766e',
-    pointBorderColor: '#fff',
+    borderColor: TOTAL_LINE_COLOR,
+    backgroundColor: trendFill || 'rgba(15,23,42,0.10)',
+    borderWidth: 2.5,
+    pointRadius: 2.5,
+    pointHoverRadius: 4,
+    pointBackgroundColor: TOTAL_LINE_COLOR,
+    pointBorderColor: '#ffffff',
     pointBorderWidth: 1.5,
-    tension: 0.35,
-    fill: false,
-    order: 0
+    pointStyle: 'line',
+    tension: 0.4,
+    cubicInterpolationMode: 'monotone',
+    fill: 'origin',
+    order: 1
   });
   var trendLabelsAll = (reportData.trend.labels || []).slice();
   var trendFullData = trendDatasets.map(function (ds) { return (ds.data || []).slice(); });
@@ -445,7 +507,7 @@ const reportData = {{REPORT_DATA_JSON}};
   if (trendLabelsAll.length > 45) {
     trendWindow.start = Math.max(0, trendLabelsAll.length - 30);
   }
-  var trendChart = new Chart(document.getElementById('trendChart'), {
+  var trendChart = new Chart(trendCanvas, {
     type: 'bar',
     data: { labels: trendLabelsAll, datasets: trendDatasets },
     options: {
@@ -453,27 +515,62 @@ const reportData = {{REPORT_DATA_JSON}};
       maintainAspectRatio: false,
       interaction: { mode: 'index', intersect: false },
       plugins: {
-        legend: { position: 'top', labels: { usePointStyle: true, boxWidth: 8, padding: 12, font: { size: 11 } } },
+        legend: {
+          position: 'top',
+          labels: {
+            usePointStyle: true,        // 平台=方块、合计=线，形状即可区分
+            boxWidth: 8,
+            boxHeight: 8,
+            padding: 12,
+            font: { size: 11 }
+          }
+        },
         tooltip: {
           callbacks: {
+            /* 悬浮按平台分色：柱子用柱色，合计折线用线色 */
+            labelColor: function (item) {
+              var ds = (item && item.dataset) || {};
+              var isLine = ds.type === 'line';
+              var solid = isLine ? (ds.borderColor || TOTAL_LINE_COLOR) : (ds.borderColor || ds.backgroundColor);
+              return {
+                borderColor: solid || TOTAL_LINE_COLOR,
+                backgroundColor: isLine ? (solid || TOTAL_LINE_COLOR) : (ds.backgroundColor || solid || TOTAL_LINE_COLOR),
+                borderWidth: isLine ? 2 : 1
+              };
+            },
+            label: function (item) {
+              var name = (item && item.dataset && item.dataset.label) || '';
+              return ' ' + name + '：' + (item.parsed.y || 0) + ' 条';
+            },
             footer: function (items) {
-              var total = items.reduce(function (sum, item) { return sum + (item.parsed.y || 0); }, 0);
-              return '合计（不含折线重复计数）：' + total + ' 条';
+              /* 只累加柱状（平台）数据，折线本身是合计，计入会翻倍 */
+              var total = items.reduce(function (sum, item) {
+                if (item.dataset && item.dataset.type === 'line') return sum;
+                return sum + (item.parsed.y || 0);
+              }, 0);
+              return '当日合计：' + total + ' 条';
             }
           }
         }
       },
       scales: {
-        y: { beginAtZero: true, stacked: true, grid: { color: '#e9efec' }, title: { display: true, text: '声量（条）' }, ticks: { precision: 0 } },
+        y: {
+          beginAtZero: true,
+          grace: '10%',
+          stacked: true,
+          grid: { color: 'rgba(15,23,42,0.06)', drawTicks: false },
+          border: { display: false },
+          title: { display: true, text: '声量（条）' },
+          ticks: { precision: 0, padding: 6 }
+        },
         x: {
           stacked: true, grid: { display: false },
-          ticks: { maxRotation: 0, autoSkip: true, maxTicksLimit: 12, font: { size: 10 } }
+          ticks: { maxRotation: 0, autoSkip: true, maxTicksLimit: 12, font: { size: 10 }, padding: 4 }
         }
       }
     }
   });
 
-  var trendCanvas = document.getElementById('trendChart');
   var trendHint = document.getElementById('trend-view-hint');
   var trendReset = document.getElementById('trend-reset');
 
@@ -649,6 +746,162 @@ const reportData = {{REPORT_DATA_JSON}};
       }
     }
   });
+})();
+</script>
+<script id="fallback-mark">
+/* ==========================================================================
+   「重点负面/正面舆情」两节的中性兜底渲染
+   compute_stats 在对应情感为空时，用中性内容按热度/互动量取前 3 条兜底，并在事件上写
+   fallback=true、summary 前置「【中性样本】」。这里只做展示层收尾（不改统计数字）：
+     1) 去掉正文里的文本标记，改成事件名后的「中性样本」小标签；
+     2) 处理建议 / 跟进建议换成中性样本口径（叙述层仍按负面/正面模板生成）；
+     3) 在两节说明段落下方补一句兜底说明，讲清样本来源与用途。
+   ========================================================================== */
+(function () {
+  var TAG_TEXT = '中性样本';
+  var MARK = '【' + TAG_TEXT + '】';
+  var REASON = {
+    'negative-table': '本期无明显负面内容，以下为互动量最高的中性样本，供人工复核。',
+    'positive-table': '本期无明显正面内容，以下为互动量最高的中性样本，供人工复核。'
+  };
+  var ADVICE = {
+    'negative-table': '中性样本，无需处置；可作常规监测样本留存，供人工复核判断。',
+    'positive-table': '中性样本，无正面倾向；不建议作为品牌素材放大，可作常规监测参考。'
+  };
+
+  function makeTag() {
+    var tag = document.createElement('span');
+    tag.className = 'fallback-tag';
+    tag.textContent = TAG_TEXT;
+    return tag;
+  }
+
+  /* 把行内某单元格文本里的【中性样本】标记去掉，返回是否命中 */
+  function stripMark(cell) {
+    if (!cell) return false;
+    var walker = document.createTreeWalker(cell, NodeFilter.SHOW_TEXT, null);
+    var hit = false;
+    var nodes = [];
+    while (walker.nextNode()) nodes.push(walker.currentNode);
+    nodes.forEach(function (node) {
+      if (node.nodeValue && node.nodeValue.indexOf(MARK) >= 0) {
+        node.nodeValue = node.nodeValue.replace(MARK, '').replace(/^\s+/, '');
+        hit = true;
+      }
+    });
+    return hit;
+  }
+
+  function addNote(anchorId, text) {
+    var anchor = document.getElementById(anchorId);
+    if (!anchor || !anchor.parentNode) return;
+    var note = document.createElement('div');
+    note.className = 'fallback-note';
+    note.innerHTML = '<b>' + TAG_TEXT + '：</b>' + text;
+    anchor.parentNode.insertBefore(note, anchor.nextSibling);
+  }
+
+  /* 概览卡上带 data-stat/data-value，可直接取到准确占比（避免手写数字与统计不一致） */
+  function ratioText(path) {
+    var node = document.querySelector('[data-stat="' + path + '"]');
+    if (!node) return '';
+    var value = parseFloat(node.getAttribute('data-value'));
+    if (!isFinite(value)) return '';
+    return (value * 100).toFixed(2) + '%';
+  }
+
+  /* 叙述层按「有负面/正面事件」写导语（会写出「识别 0 起、取前 3 起展示」这种自相矛盾），
+     兜底时改写成中性口径 */
+  function setIntro(introId, kind) {
+    var el = document.getElementById(introId);
+    if (!el) return;
+    if (kind === 'negative') {
+      el.textContent = '本期未识别到负面内容（负面占比 ' + (ratioText('sentiment.overall.negative.ratio') || '0.00%') +
+        '），舆情面平稳。';
+    } else {
+      el.textContent = '本期未识别到正面内容（正面占比 ' + (ratioText('sentiment.overall.positive.ratio') || '0.00%') +
+        '）。';
+    }
+  }
+
+  function markSection(tableId, introId, adviceIndex) {
+    var table = document.getElementById(tableId);
+    if (!table) return 0;
+    var rows = table.querySelectorAll('tbody tr');
+    var tagged = 0;
+    Array.prototype.forEach.call(rows, function (row) {
+      var cells = row.children;
+      if (!cells || !cells.length) return;
+      var hit = false;
+      Array.prototype.forEach.call(cells, function (cell) {
+        if (stripMark(cell)) hit = true;
+      });
+      if (!hit) return;
+      tagged += 1;
+      // 事件名后加小字标签（标题单元格里的 .cell-strong）
+      var nameCell = row.querySelector('.cell-strong');
+      if (nameCell && !nameCell.querySelector('.fallback-tag')) {
+        nameCell.appendChild(makeTag());
+      }
+      // 处理建议 / 跟进建议：换成中性样本口径，避免沿用负面/正面模板话术
+      // （保留原有的 .cell-sub 小字与原文链接，只替换主文案）
+      var adviceCell = adviceIndex >= 0 ? cells[adviceIndex] : null;
+      if (adviceCell) {
+        var keep = Array.prototype.slice.call(adviceCell.querySelectorAll('.cell-sub, .src-link'));
+        adviceCell.textContent = ADVICE[tableId] || '';
+        keep.forEach(function (node) { adviceCell.appendChild(node); });
+      }
+      // 正面表还有「是否值得跟进放大」徽标（索引 4）：中性样本一律「否」
+      var worthCell = tableId === 'positive-table' ? cells[4] : null;
+      if (worthCell) {
+        var badge = worthCell.querySelector('.badge');
+        if (badge) {
+          badge.className = 'badge info';
+          badge.textContent = '否';
+        }
+      }
+    });
+    if (tagged && introId) addNote(introId, REASON[tableId] || '');
+    return tagged;
+  }
+  try {
+    var negativeTagged = markSection('negative-table', 'negative-intro', 6);
+    var positiveTagged = markSection('positive-table', 'positive-intro', 5);
+    // 叙述层仍按「有负面/正面事件」写导语与建议，兜底时一并改成中性口径
+    if (negativeTagged) {
+      setIntro('negative-intro', 'negative');
+      appendNoteLine('negative-note', '本期无负面内容，以上为中性样本兜底，未按负面处理状态标注。');
+      rewriteSuggestion('负面台账：',
+        '负面监测：本期未识别到负面内容，建议保持关键词与评论抓取频次，持续观察评论区情绪变化。');
+    }
+    if (positiveTagged) {
+      setIntro('positive-intro', 'positive');
+      rewriteSuggestion('正面放大：',
+        '内容供给：本期无明显正面内容，建议加强自有渠道的正面选题（雇主品牌、员工故事、产品科普），逐步改善内容结构。');
+    }
+  } catch (err) {
+    if (window.console && console.warn) console.warn('[report] 中性样本标注失败', err);
+  }
+
+  /* 在已有说明段落末尾补一句（负面的「状态说明」讲的是负面处理状态规则） */
+  function appendNoteLine(noteId, text) {
+    var el = document.getElementById(noteId);
+    if (!el) return;
+    if ((el.textContent || '').indexOf(text) >= 0) return;
+    el.appendChild(document.createTextNode(' ' + text));
+  }
+
+  /* 把以 prefix 开头的建议条目整条替换为 text（保留序号） */
+  function rewriteSuggestion(prefix, text) {
+    var items = document.querySelectorAll('#section-suggestions .suggestion');
+    Array.prototype.forEach.call(items, function (item) {
+      var body = item.textContent || '';
+      var idx = body.indexOf(prefix);
+      if (idx < 0) return;
+      var number = (item.querySelector('b') || {}).textContent || '';
+      item.textContent = (number ? number + ' ' : '') + text;
+    });
+  }
 })();
 </script>
 </body>

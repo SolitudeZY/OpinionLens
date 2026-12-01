@@ -722,7 +722,7 @@ def build_report_package(
     app_db_path: str = "",
     batch_size: int = 50,
     brand: str = "示例科技",
-    title: str = "示例科技舆情监测周报",
+    title: str = "示例科技舆情监测报告",
     sentiment_model: str = "",
     max_contents: int = 500,
     max_samples: int = 20,
@@ -839,6 +839,27 @@ def build_report_package(
     except ValueError:
         stats = _empty_stats(report_date=report_date, brand=brand, title=title,
                              window_start=window_start, window_end=window_end, warnings=warnings)
+    # 数据窗口可以很长（report_manager 不设天数上限），但**趋势图按天聚合最多 90 天**：
+    # 更早的数据只计入总计/排名/情感统计，不画进折线。这里把口径写进 stats.trend.note，
+    # 报告页与 AI 叙述都能读到，避免用户以为「选了三年，趋势图漏了两年」。
+    total_window_days = (window_end_dt.date() - window_start_dt.date()).days + 1
+    if total_window_days > window_days:
+        trend_note = (
+            f"数据窗口 {total_window_days} 天，趋势图仅展示最近 {window_days} 天"
+            "（更早的数据计入总计/平台排名/情感统计）"
+        )
+        trend_block = stats.setdefault("trend", {})
+        if isinstance(trend_block, dict):
+            existing_note = str(trend_block.get("note") or "").strip()
+            trend_block["note"] = f"{existing_note}；{trend_note}" if existing_note else trend_note
+            trend_window_block = trend_block.setdefault("window", {})
+            if isinstance(trend_window_block, dict):
+                trend_window_block.setdefault("days", window_days)
+        report_block = stats.get("report")
+        if isinstance(report_block, dict):
+            tw_block = report_block.setdefault("trend_window", {})
+            if isinstance(tw_block, dict):
+                tw_block["note"] = trend_note
     # stats 里再补情感分析信息与 warnings（compute_stats 会复制 dataset.data_quality/warnings）
     stats.setdefault("data_quality", {})["sentiment"] = sentiment_info
     # 关键词匹配口径（strict/loose/auto 的实际结果）同时落到 stats.data_quality，供报告页/AI 叙述引用；
@@ -968,7 +989,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--data-dir", default="")
     parser.add_argument("--report-date", default="")
     parser.add_argument("--brand", default="示例科技")
-    parser.add_argument("--title", default="示例科技舆情监测周报")
+    parser.add_argument("--title", default="示例科技舆情监测报告")
     parser.add_argument("--sentiment-model", default="stub")
     parser.add_argument("--stub-analyzer", action="store_true", help="使用离线启发式 analyzer（演示）")
     parser.add_argument("--no-analyzer", action="store_true", help="不传 analyzer，情感按 neutral 兜底")

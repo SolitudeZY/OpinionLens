@@ -376,7 +376,7 @@ def _dict_merge(base: Dict[str, Any], extra: Dict[str, Any]) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 # 提示词
 # ---------------------------------------------------------------------------
-NARRATIVE_SYSTEM_PROMPT = """你是「舆见 OpinionLens」舆情监测周报的叙述层引擎（narrative@v1）。
+NARRATIVE_SYSTEM_PROMPT = """你是「舆见 OpinionLens」舆情监测报告的叙述层引擎（narrative@v1）。
 
 【唯一任务】
 根据用户消息中的 JSON（report_meta / counts / stats / samples，修订时另有 previous_narrative 与 instruction），
