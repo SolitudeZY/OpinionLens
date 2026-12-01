@@ -166,15 +166,26 @@ $resultsPayload = $null
 try {
   $electronArgs = @('.', '--dev', "--remote-debugging-port=$Port", '--e2e-hidden')
   if ($NoSidecar) { $electronArgs += '--no-sidecar' }
-  $commandLine = 'node_modules\.bin\electron.cmd ' + ($electronArgs -join ' ')
-  Write-Step "启动：cmd /d /s /c `"$commandLine`"（cwd=$desktopDir）"
-
-  $proc = Start-Process -FilePath 'cmd.exe' `
-    -ArgumentList @('/d', '/s', '/c', $commandLine) `
-    -WorkingDirectory $desktopDir `
-    -PassThru `
-    -RedirectStandardOutput $stdoutLog `
-    -RedirectStandardError $stderrLog
+  # 直接用 electron.exe：绕开 .cmd shim，避免每次弹一个 cmd 黑框（同时也少一层进程）
+  $electronExe = Join-Path $desktopDir 'node_modules\electron\dist\electron.exe'
+  if (Test-Path $electronExe) {
+    Write-Step "启动：electron.exe $($electronArgs -join ' ')（cwd=$desktopDir）"
+    $proc = Start-Process -FilePath $electronExe `
+      -ArgumentList $electronArgs `
+      -WorkingDirectory $desktopDir `
+      -PassThru -WindowStyle Hidden `
+      -RedirectStandardOutput $stdoutLog `
+      -RedirectStandardError $stderrLog
+  } else {
+    $commandLine = 'node_modules\.bin\electron.cmd ' + ($electronArgs -join ' ')
+    Write-Step "启动：cmd /d /s /c `"$commandLine`"（cwd=$desktopDir；未找到 electron.exe，回退 cmd shim）"
+    $proc = Start-Process -FilePath 'cmd.exe' `
+      -ArgumentList @('/d', '/s', '/c', $commandLine) `
+      -WorkingDirectory $desktopDir `
+      -PassThru -WindowStyle Hidden `
+      -RedirectStandardOutput $stdoutLog `
+      -RedirectStandardError $stderrLog
+  }
   $launchPid = [int]$proc.Id
   Write-Step "Electron 启动器 PID=$launchPid，等待 CDP 端口 $Port（上限 ${TimeoutSeconds}s）"
 

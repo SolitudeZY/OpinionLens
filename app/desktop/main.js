@@ -822,7 +822,17 @@ async function createMainWindow() {
 
   window.once('ready-to-show', () => {
     if (E2E_HIDDEN) {
-      appendMainLog('createMainWindow：ready-to-show → 保持隐藏（--e2e-hidden）');
+      // 纯 show:false 的窗口在 Windows 上不会为部分帧合成表面，CDP 截图会拿到空白图。
+      // 这里改成「显示但完全透明 + 挪到屏幕外 + 不抢焦点」：真实合成表面（截图可靠），
+      // 用户侧不可见、不打断全屏游戏。
+      try {
+        window.setOpacity(0);
+        window.setBounds({ x: -20000, y: -20000, width: 1400, height: 900 });
+        window.showInactive();
+        appendMainLog('createMainWindow：ready-to-show → 透明离屏显示（--e2e-hidden）');
+      } catch (error) {
+        appendMainLog(`createMainWindow：e2e-hidden 透明显示失败（${error.message}），回退为不显示`);
+      }
       return;
     }
     appendMainLog('createMainWindow：ready-to-show → show');
@@ -1568,7 +1578,10 @@ app.whenReady().then(async () => {
   /* 启动后静默检查一次更新（每天上限一次；有更新只推事件，不弹窗打扰） */
   scheduleAutoCheck();
 
-  if (CLI.dev && !CLI.screenshotPath) {
+  // DevTools 默认不弹：e2e / 截图 / --e2e-hidden 下自动开只会多一个窗口打扰用户。
+  // 需要时显式加 `--devtools`（或设 OPINIONLENS_DEVTOOLS=1）。
+  const WANT_DEVTOOLS = process.argv.includes('--devtools') || String(process.env.OPINIONLENS_DEVTOOLS || '') === '1';
+  if (WANT_DEVTOOLS && !CLI.screenshotPath && !E2E_HIDDEN) {
     mainWindow?.webContents.openDevTools({ mode: 'detach' });
   }
 });
