@@ -779,6 +779,182 @@ def test_split_equivalence(media_db: str) -> None:
 
 
 # ---------------------------------------------------------------------------
+# 2d) 关键词自动放宽（strict 0 条 → loose 片段匹配）
+# ---------------------------------------------------------------------------
+def build_keyword_relax_db(path: str, variant: str = "partial") -> None:
+    """构造关键词放宽场景的 xhs 库（只建 xhs 两张表，其它平台表缺失只记 warning）。
+
+    ``variant``：
+      * ``whole``   —— 含一条整串/语序容忍可命中的内容（strict 命中 1 条）；
+      * ``partial`` —— 只有「德科」或「外企」单片段可命中的内容（strict 0 / loose 2 条）；
+      * ``none``    —— 内容与关键词完全无关（strict 0 / loose 0）。
+    """
+    if os.path.exists(path):
+        os.remove(path)
+    rows = [
+        # 整串/语序容忍命中：strict 就能拿到
+        dict(note_id="k_whole", title="外企德科 面试分享", desc="",
+             time="2026-11-05 10:00:00", note_url="https://xhs/k1"),
+        # 只有「德科」片段命中
+        dict(note_id="k_deke", title="德科上班一年", desc="",
+             time="2026-11-05 11:00:00", note_url="https://xhs/k2"),
+        # 只有「外企」片段命中
+        dict(note_id="k_waiqi", title="外企生活", desc="",
+             time="2026-11-05 12:00:00", note_url="https://xhs/k3"),
+        # 完全无关：strict/loose 都不该命中
+        dict(note_id="k_none", title="行业新闻", desc="完全无关的内容",
+             time="2026-11-05 13:00:00", note_url="https://xhs/k4"),
+    ]
+    if variant == "whole":
+        picked = [row for row in rows if row["note_id"] in ("k_whole", "k_none")]
+    elif variant == "none":
+        picked = [row for row in rows if row["note_id"] == "k_none"]
+    else:
+        picked = [row for row in rows if row["note_id"] in ("k_deke", "k_waiqi", "k_none")]
+    common = {
+        "creator_hash": "u1",
+        "nickname": "作者",
+        "add_ts": _epoch_ms("2026-11-09 10:00:00"),
+        "last_modify_ts": _epoch_ms("2026-11-09 10:00:00"),
+        "source_keyword": "德科外企",
+    }
+    conn = sqlite3.connect(path)
+    try:
+        _create_table(conn, "xhs_note")
+        _create_table(conn, "xhs_note_comment")
+        _insert(conn, "xhs_note", [dict(common, **row) for row in picked])
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_keyword_relax(tmp_dir: str) -> None:
+    """关键词 auto 放宽：strict 0 条时自动用相邻双字片段匹配（真实案例 德科外企）。"""
+    section("2d) 关键词自动放宽（strict → loose 片段匹配）")
+    whole_db = os.path.join(tmp_dir, "kw_whole.db")
+    partial_db = os.path.join(tmp_dir, "kw_partial.db")
+    none_db = os.path.join(tmp_dir, "kw_none.db")
+    build_keyword_relax_db(whole_db, "whole")
+    build_keyword_relax_db(partial_db, "partial")
+    build_keyword_relax_db(none_db, "none")
+    keywords = ["德科外企"]
+
+    # 1) strict 能命中时不放宽
+    strict_dataset, strict_quality = load_report_dataset(
+        whole_db, window_start=WINDOW_START, window_end=WINDOW_END, keywords=keywords,
+    )
+    match = strict_quality["keyword_match"]
+    check("strict 能命中时 mode_used=strict / relaxed=False",
+          match["mode_requested"] == "auto" and match["mode_used"] == "strict"
+          and match["relaxed"] is False and match["fragments"] == [],
+          json.dumps(match, ensure_ascii=False))
+    check("strict 命中时不放宽：条数 = strict_hits = 1",
+          len(strict_dataset.contents) == 1 and match["strict_hits"] == 1
+          and match["loose_hits"] == 1,
+          f"contents={len(strict_dataset.contents)} match={json.dumps(match, ensure_ascii=False)}")
+
+    # 2) auto：strict 0 条 → loose 片段匹配
+    relaxed_dataset, relaxed_quality = load_report_dataset(
+        partial_db, window_start=WINDOW_START, window_end=WINDOW_END, keywords=keywords,
+    )
+    relaxed = relaxed_quality["keyword_match"]
+    check("auto：strict 0 条自动放宽为 loose",
+          relaxed["mode_requested"] == "auto" and relaxed["mode_used"] == "loose"
+          and relaxed["relaxed"] is True,
+          json.dumps(relaxed, ensure_ascii=False))
+    check("auto 放宽后命中单片段内容（德科/外企 2 条）",
+          len(relaxed_dataset.contents) == 2 and relaxed["loose_hits"] == 2
+          and relaxed["strict_hits"] == 0,
+          f"contents={len(relaxed_dataset.contents)} "
+          f"ids={[item['content_id'] for item in relaxed_dataset.contents]}")
+    check("auto 放宽记录实际命中的片段（去重、非空）",
+          bool(relaxed["fragments"]) and set(relaxed["fragments"]) <= {"德科", "外企"}
+          and len(relaxed["fragments"]) == len(set(relaxed["fragments"])),
+          json.dumps(relaxed["fragments"], ensure_ascii=False))
+    check("auto 放宽不引入完全无关内容（k_none 被排除）",
+          all(item["content_id"] != "k_none" for item in relaxed_dataset.contents),
+          str([item["content_id"] for item in relaxed_dataset.contents]))
+
+    # 3) 显式 strict：同数据仍 0 条
+    strict_only_dataset, strict_only_quality = load_report_dataset(
+        partial_db, window_start=WINDOW_START, window_end=WINDOW_END, keywords=keywords,
+        keyword_mode="strict",
+    )
+    strict_only = strict_only_quality["keyword_match"]
+    check("显式 strict：同数据 0 条且 relaxed=False",
+          len(strict_only_dataset.contents) == 0 and strict_only["relaxed"] is False
+          and strict_only["mode_used"] == "strict" and strict_only["mode_requested"] == "strict",
+          json.dumps(strict_only, ensure_ascii=False))
+
+    # 4) 显式 loose：直接放宽（不先跑 strict，strict_hits 记 0）
+    loose_dataset, loose_quality = load_report_dataset(
+        partial_db, window_start=WINDOW_START, window_end=WINDOW_END, keywords=keywords,
+        keyword_mode="loose",
+    )
+    loose = loose_quality["keyword_match"]
+    check("显式 loose：直接放宽命中 2 条",
+          len(loose_dataset.contents) == 2 and loose["mode_requested"] == "loose"
+          and loose["mode_used"] == "loose" and loose["relaxed"] is True
+          and loose["strict_hits"] == 0 and loose["loose_hits"] == 2,
+          json.dumps(loose, ensure_ascii=False))
+
+    # 5) 两次都 0：口径保持 strict
+    none_dataset, none_quality = load_report_dataset(
+        none_db, window_start=WINDOW_START, window_end=WINDOW_END, keywords=keywords,
+    )
+    none_match = none_quality["keyword_match"]
+    check("strict/loose 都 0 条：mode_used 保持 strict、relaxed=False",
+          len(none_dataset.contents) == 0 and none_match["mode_used"] == "strict"
+          and none_match["relaxed"] is False and none_match["fragments"] == []
+          and none_match["strict_hits"] == 0 and none_match["loose_hits"] == 0,
+          json.dumps(none_match, ensure_ascii=False))
+
+    # 6) 7) 走数据包：warnings 提示 + stats.data_quality 透传 + 2 字关键词不放宽
+    with tempfile.TemporaryDirectory(prefix="kw_pkg_") as app_dir:
+        app_db = os.path.join(app_dir, "app.db")
+        relaxed_package = build_report_package(
+            partial_db, WINDOW_START, WINDOW_END, keywords, DEFAULT_PLATFORMS, None,
+            app_db_path=app_db, report_date=WINDOW_END,
+        )
+        package_match = relaxed_package["stats"]["data_quality"]["keyword_match"]
+        check("keyword_match 透传到 stats.data_quality",
+              package_match == relaxed, json.dumps(package_match, ensure_ascii=False))
+        warnings = [str(item) for item in relaxed_package["stats"]["warnings"]]
+        relax_warnings = [item for item in warnings if "放宽" in item]
+        check("relaxed 时 warnings 出现放宽提示（含片段与条数）",
+              bool(relax_warnings) and "德科" in "".join(relax_warnings)
+              and "2 条" in "".join(relax_warnings),
+              "；".join(warnings)[:200])
+        whole_package = build_report_package(
+            whole_db, WINDOW_START, WINDOW_END, keywords, DEFAULT_PLATFORMS, None,
+            app_db_path=app_db, report_date=WINDOW_END,
+        )
+        check("未放宽时 warnings 不含放宽提示",
+              not any("放宽" in str(item) for item in whole_package["stats"]["warnings"]),
+              "；".join(str(item) for item in whole_package["stats"]["warnings"])[:200])
+
+    two_char_dataset, two_char_quality = load_report_dataset(
+        partial_db, window_start=WINDOW_START, window_end=WINDOW_END, keywords=["科德"],
+    )
+    two_char = two_char_quality["keyword_match"]
+    check("2 字关键词不走片段放宽（仍按子串，0 条、relaxed=False）",
+          len(two_char_dataset.contents) == 0 and two_char["mode_used"] == "strict"
+          and two_char["relaxed"] is False and two_char["fragments"] == [],
+          json.dumps(two_char, ensure_ascii=False))
+
+    # 0 条文案：auto 不放宽 / 放宽仍 0 两种兜底说明
+    from report_data import no_data_message as _no_data_message
+
+    text = _no_data_message({}, {"mode_requested": "auto", "relaxed": False})
+    check("0 条文案（auto 未放宽）补「已尝试放宽匹配仍无结果」",
+          "已尝试放宽匹配仍无结果" in text, text)
+    text = _no_data_message({}, {"mode_requested": "auto", "relaxed": True,
+                                 "fragments": ["德科", "外企"]})
+    check("0 条文案（放宽仍 0）带实际片段",
+          "已放宽为片段匹配（德科/外企）仍无结果" in text, text)
+
+
+# ---------------------------------------------------------------------------
 # main
 # ---------------------------------------------------------------------------
 def main() -> int:
@@ -797,6 +973,7 @@ def main() -> int:
         test_time_helpers()
         test_dataset_loading(media_db)
         test_keyword_word_order(media_db)
+        test_keyword_relax(tmp_dir)
         test_no_data_message()
         test_package_and_sentiment(media_db, app_db)
         test_empty_and_edge(media_db)

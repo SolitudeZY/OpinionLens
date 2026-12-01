@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib
+import inspect
 import json
 import logging
 import os
@@ -261,6 +262,7 @@ class ReportManager:
         self.ai = LocalLLMClient(cfg, llm=llm)
         self._loader = report_data_loader or _load_report_data_module
         self._build_fn, self._build_error = self._loader()
+        self._accepts_keyword_mode: Optional[bool] = None
         self._lock = threading.RLock()
         self._tasks: Dict[str, Dict[str, Any]] = {}
         self._queue: "queue.Queue[_ReportJob]" = queue.Queue()
@@ -568,6 +570,7 @@ class ReportManager:
         window_start, window_end = self._parse_window(body)
         keywords = self._parse_keywords(body.get("keywords"))
         platforms = self._parse_platforms(body.get("platforms"))
+        keyword_mode = self._parse_keyword_mode(body.get("keyword_mode"))
         report_id = REPORT_ID_PREFIX + uuid.uuid4().hex[:12]
         created = now_iso()
         task: Dict[str, Any] = {
@@ -579,6 +582,7 @@ class ReportManager:
             "window_end": window_end,
             "keywords": keywords,
             "platforms": platforms,
+            "keyword_mode": keyword_mode,
             "created_at": created,
             "updated_at": created,
             "remote_report_id": "",
@@ -699,17 +703,22 @@ class ReportManager:
             error=None,
         )
         started = time.monotonic()
+        build_kwargs: Dict[str, Any] = {
+            "db_path": str(self.cfg.media_db),
+            "window_start": task["window_start"],
+            "window_end": task["window_end"],
+            "keywords": list(task.get("keywords") or []),
+            "platforms": list(task.get("platforms") or []),
+            "sentiment_analyzer": self.ai.analyze_sentiment,
+            "report_date": task["window_end"],
+            "data_dir": str(self.cfg.data_dir),
+        }
+        # keyword_mode 只有真实 report_data 认识（替身/旧版模块签名里没有），按签名决定是否传，
+        # 避免 selftest 注入的 _fake_report_data 因多一个参数报 TypeError。
+        if self._build_accepts_keyword_mode():
+            build_kwargs["keyword_mode"] = str(task.get("keyword_mode") or "auto")
         try:
-            package = build_fn(
-                db_path=str(self.cfg.media_db),
-                window_start=task["window_start"],
-                window_end=task["window_end"],
-                keywords=list(task.get("keywords") or []),
-                platforms=list(task.get("platforms") or []),
-                sentiment_analyzer=self.ai.analyze_sentiment,
-                report_date=task["window_end"],
-                data_dir=str(self.cfg.data_dir),
-            )
+            package = build_fn(**build_kwargs)
         except ServiceError:
             raise
         except Exception as exc:  # noqa: BLE001
@@ -756,10 +765,17 @@ class ReportManager:
             except AttributeError:
                 window_filter = {}
             message = "所选时间窗口和平台没有匹配数据，未生成报告。请调整时间范围、平台或关键词后重试。"
+            keyword_match: Dict[str, Any] = {}
+            try:
+                keyword_match = as_dict(
+                    ((package.get("stats") or {}).get("data_quality") or {}).get("keyword_match")
+                )
+            except AttributeError:
+                keyword_match = {}
             try:
                 from report_data import no_data_message as _no_data_message
 
-                message = _no_data_message(window_filter)
+                message = _no_data_message(window_filter, keyword_match)
             except Exception:  # noqa: BLE001 - 文案增强失败不影响主流程
                 log.debug("no_data_message 不可用，使用兜底文案", exc_info=True)
             self._update(
@@ -1098,7 +1114,29 @@ class ReportManager:
             return self._build_fn
         # 懒加载：report_data.py 可能稍后就绪（开发期）
         self._build_fn, self._build_error = self._loader()
+        self._accepts_keyword_mode = None  # 换了实现 → 重新探测签名
         return self._build_fn
+
+    def _build_accepts_keyword_mode(self) -> bool:
+        """构建函数是否认识 ``keyword_mode``（替身/旧版模块没有该参数）。
+
+        selftest 会用 ``SIDECAR_REPORT_DATA_MODULE=_fake_report_data`` 注入替身，
+        它的签名固定，多传参数会 TypeError；这里按签名（或 **kwargs）判断后再决定是否传。
+        """
+        cached = self._accepts_keyword_mode
+        if cached is not None:
+            return cached
+        accepts = False
+        if self._build_fn is not None:
+            try:
+                params = inspect.signature(self._build_fn).parameters
+                accepts = "keyword_mode" in params or any(
+                    param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()
+                )
+            except (TypeError, ValueError):  # 内置/部分 C 扩展 callable 取不到签名
+                accepts = False
+        self._accepts_keyword_mode = accepts
+        return accepts
 
     def _require_task(self, report_id: str) -> Dict[str, Any]:
         with self._lock:
@@ -1276,6 +1314,20 @@ class ReportManager:
         if len(keywords) > 20:
             raise ServiceError("INVALID_PARAMS", "keywords 最多 20 个", 400)
         return keywords
+
+    def _parse_keyword_mode(self, value: Any) -> str:
+        """关键词匹配口径：``auto``（默认）/ ``strict`` / ``loose``。
+
+        非法值不报 422（前端可能先上线、字段也可能被手工改），记一条 warning 后按 ``auto`` 处理：
+        auto 本身是「strict 命中 0 条时自动放宽」，对用户最稳妥。
+        """
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return "auto"
+        text = str(value).strip().lower()
+        if text in ("auto", "strict", "loose"):
+            return text
+        log.warning("忽略非法的 keyword_mode=%r（可选 auto/strict/loose），按 auto 处理", value)
+        return "auto"
 
     def _parse_platforms(self, value: Any) -> List[str]:
         if value is None or (isinstance(value, (list, tuple)) and not value):

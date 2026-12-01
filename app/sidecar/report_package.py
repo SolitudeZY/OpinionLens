@@ -54,7 +54,7 @@ from report_common import (
     parse_publish_time,
     parse_window,
 )
-from report_dataset import load_report_dataset
+from report_dataset import KEYWORD_FRAGMENT_LIMIT, load_report_dataset
 from report_sentiment import analyze_dataset_sentiment
 
 
@@ -625,14 +625,20 @@ def _window_label(window_start: str, window_end: str) -> str:
         return f"{window_start} ~ {window_end}"
 
 
-def no_data_message(window_filter: Optional[Dict[str, Any]] = None) -> str:
+def no_data_message(window_filter: Optional[Dict[str, Any]] = None,
+                    keyword_match: Optional[Dict[str, Any]] = None) -> str:
     """「窗口内 0 条」时的可解释文案：把过滤计数摊开，让用户知道是时间还是关键词的问题。
 
     背景：用户选了整整一年窗口仍然「没有匹配数据」，实际是窗口内 22 条内容全部被
     「正文必须包含关键词整串」滤掉（正文写「外企德科」，关键词是「德科外企」）。
     只报「没有匹配数据」会让人以为采集或数据库坏了。
+
+    ``keyword_match``（``quality["keyword_match"]``）用于补一句匹配口径说明：
+      * 已经放宽（``relaxed=True``）仍 0 条 → 「已放宽为片段匹配（德科/外企）仍无结果」；
+      * ``mode_requested="auto"`` 但没能放宽（无长关键词 / 放宽也 0 条）→ 「已尝试放宽匹配仍无结果」。
     """
     info = window_filter if isinstance(window_filter, dict) else {}
+    match = keyword_match if isinstance(keyword_match, dict) else {}
     try:
         outside = int(info.get("outside_window") or 0)
     except (TypeError, ValueError):
@@ -653,8 +659,27 @@ def no_data_message(window_filter: Optional[Dict[str, Any]] = None) -> str:
         parts.append(f"关键词不相关 {irrelevant} 条")
     if missing_time:
         parts.append(f"缺少发布时间 {missing_time} 条")
+
+    notes: List[str] = []
+    relaxed = bool(match.get("relaxed"))
+    mode_requested = str(match.get("mode_requested") or "")
+    fragments = [
+        str(item) for item in (match.get("fragments") or []) if str(item).strip()
+    ][:KEYWORD_FRAGMENT_LIMIT]
+    if relaxed:
+        fragment_text = "/".join(fragments)
+        notes.append(
+            f"已放宽为片段匹配（{fragment_text}）仍无结果" if fragment_text
+            else "已放宽为片段匹配仍无结果"
+        )
+    elif mode_requested == "auto":
+        notes.append("已尝试放宽匹配仍无结果")
+
     if not parts:
-        return "所选时间窗口和平台没有匹配数据，未生成报告。请调整时间范围、平台或关键词后重试。"
+        return (
+            "所选时间窗口和平台没有匹配数据，未生成报告。请调整时间范围、平台或关键词后重试。"
+            + (f"（{'；'.join(notes)}）" if notes else "")
+        )
 
     advice: List[str] = []
     if irrelevant:
@@ -665,7 +690,10 @@ def no_data_message(window_filter: Optional[Dict[str, Any]] = None) -> str:
         advice.append("发布时间不在窗口内占多数时，说明采到的是更早的内容，请放宽时间范围")
     if missing_time:
         advice.append("缺发布时间的条目无法判断是否在窗口内，可检查采集日志是否有解析告警")
-    return "所选时间窗口和平台没有匹配数据（" + " · ".join(parts) + "）。" + "；".join(advice) + "。"
+    tail = advice + notes
+    if not tail:
+        return "所选时间窗口和平台没有匹配数据（" + " · ".join(parts) + "）。"
+    return "所选时间窗口和平台没有匹配数据（" + " · ".join(parts) + "）。" + "；".join(tail) + "。"
 
 
 def _resolve_app_db_path(db_path: str, *, data_dir: str = "", app_db_path: str = "") -> str:
@@ -700,6 +728,7 @@ def build_report_package(
     max_samples: int = 20,
     include_contents: bool = True,
     instruction: str = "",
+    keyword_mode: str = "auto",
 ) -> ReportPackage:
     """
     构建「公共舆情数据包 v1」（`public-sentiment-data@v1`）。
@@ -714,7 +743,10 @@ def build_report_package(
       data_dir           exe 数据目录（用于定位 app.db；默认由 db_path 推导 <data-dir>）；
       app_db_path        显式 app.db 路径（优先级最高，测试可用临时库）；
       batch_size         情感分析每批文本数（≤200）；
-      include_contents   是否在包中附带 contents 摘要（≤max_contents）。
+      include_contents   是否在包中附带 contents 摘要（≤max_contents）；
+      keyword_mode       关键词匹配口径：``auto``（默认，strict 0 条时自动放宽到片段匹配）/
+                         ``strict``（整串 + 语序容忍）/ ``loose``（相邻双字片段匹配）；
+                         实际用了哪种口径见 `stats.data_quality.keyword_match`。
 
     返回：`ReportPackage`（结构见本模块 TypedDict）；返回前会过 `validate_report_package()`，
     结构不合格抛 `ReportPackageInvalid`（REPORT_PACKAGE_INVALID）。
@@ -734,15 +766,29 @@ def build_report_package(
 
     resolved_app_db = _resolve_app_db_path(db_path, data_dir=data_dir, app_db_path=app_db_path)
 
-    dataset, _quality = load_report_dataset(
+    dataset, quality = load_report_dataset(
         db_path,
         window_start=window_start,
         window_end=window_end,
         keywords=keyword_list,
         platforms=platform_codes,
+        keyword_mode=keyword_mode,
     )
+    keyword_match = dict(quality.get("keyword_match") or {})
 
     warnings: List[str] = list(dataset.warnings)
+    if keyword_match.get("relaxed"):
+        fragments = [
+            str(item) for item in (keyword_match.get("fragments") or []) if str(item).strip()
+        ][:KEYWORD_FRAGMENT_LIMIT]
+        fragment_text = "/".join(fragments)
+        hits = int(keyword_match.get("loose_hits") or len(dataset.contents) or 0)
+        if str(keyword_match.get("mode_requested") or "") == "loose":
+            warnings.append(f"关键词按片段放宽匹配（{fragment_text}），命中 {hits} 条")
+        else:
+            warnings.append(
+                f"窗口内未命中完整关键词，已自动放宽为片段匹配（{fragment_text}），命中 {hits} 条"
+            )
     sentiment_info = analyze_dataset_sentiment(
         dataset,
         sentiment_analyzer,
@@ -795,6 +841,9 @@ def build_report_package(
                              window_start=window_start, window_end=window_end, warnings=warnings)
     # stats 里再补情感分析信息与 warnings（compute_stats 会复制 dataset.data_quality/warnings）
     stats.setdefault("data_quality", {})["sentiment"] = sentiment_info
+    # 关键词匹配口径（strict/loose/auto 的实际结果）同时落到 stats.data_quality，供报告页/AI 叙述引用；
+    # 空数据走 _empty_stats 分支时 data_quality 是固定结构，这里显式补上，保证两条分支键一致。
+    stats.setdefault("data_quality", {})["keyword_match"] = keyword_match
     stats["warnings"] = _unique(stats.get("warnings", []) + warnings)
 
     # ---- 8000 数据包校验要求（2026-11-09 真实联调修复）----

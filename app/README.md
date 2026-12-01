@@ -250,6 +250,12 @@ UI 只调 sidecar API（后台线程生成，不阻塞界面）。
 本地报告产物：`<data-dir>/reports/<report_id>/meta.json`（状态/版本/错误，重启可读）、`v1.html`、`v2.html`…、
 `narrative_v{n}.json`（模型叙述缓存，修订用）。
 
+**关键词匹配口径（`keyword_mode`）**：`strict` 只认整串（含中文语序容忍，「德科外企」可命中正文「外企德科」）；
+`loose` 把长关键词（≥3 字）拆成相邻双字片段（「德科」「科外」「外企」），任一片段命中标题/正文/昵称即算相关，
+2 字关键词仍按子串；默认 `auto` 先 strict，**窗口内 strict 命中 0 条且存在 ≥3 字关键词**时自动改用 loose 再跑一次，
+并在 `stats.data_quality.keyword_match`（`{mode_requested, mode_used, relaxed, fragments, strict_hits, loose_hits}`）
+与 `stats.warnings` 里说明「已自动放宽为片段匹配（德科/外企），命中 N 条」；两次都 0 条时口径回落到 strict。
+
 **日期选择（2026-11-13）**：开始/结束日期改为 **Ant Design 风格日历浮层**（纯原生 JS 实现，不引入第三方库/CDN）：
 点击日期框弹出日历，支持年/月面板切换、上月/下月、今天/清空与键盘操作，不再使用浏览器原生 `<input type="date">`。
 
@@ -260,7 +266,7 @@ UI 只调 sidecar API（后台线程生成，不阻塞界面）。
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| POST | `/api/reports` | 生成报告；body 可选 `{window_start?, window_end?, keywords?, platforms?}`；默认最近 7 天、全部平台、关键词取 `media_crawler.db` 中 distinct 非空 `source_keyword`（≤20）；返回 `202 {report_id,status:"queued",...}`。未配置/未连接 AI 服务不再 409：自动走本地模板生成（degraded） |
+| POST | `/api/reports` | 生成报告；body 可选 `{window_start?, window_end?, keywords?, platforms?, keyword_mode?}`；默认最近 7 天、全部平台、关键词取 `media_crawler.db` 中 distinct 非空 `source_keyword`（≤20）；`keyword_mode` 取 `auto`（默认，strict 命中 0 条时自动放宽为相邻双字片段匹配）/`strict`/`loose`，非法值忽略并记 warning 后按 `auto`；返回 `202 {report_id,status:"queued",...}`。未配置/未连接 AI 服务不再 409：自动走本地模板生成（degraded） |
 | GET | `/api/reports` | 报告列表（status/stage/progress/版本/窗口/错误/`html_available`） |
 | GET | `/api/reports/{id}` | 详情：`title`、status∈queued/running/completed/degraded/failed、stage、progress、current_version、versions[]、error、`html_available`、`file_path`、`narrative_generated_by`、`ai_fallback_reason`、`meta` |
 | GET | `/api/reports/{id}/html?version=` | 读取本地 HTML：`{report_id,version,html,html_sha256,bytes}`（默认最新版） |

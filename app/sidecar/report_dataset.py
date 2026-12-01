@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import os
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from report_common import (
     COMMENT_SPECS,
@@ -119,17 +119,26 @@ def _row_interactions(row: Dict[str, Any], spec: Dict[str, Any]) -> Dict[str, in
 # ---------------------------------------------------------------------------
 # 关键词召回 / 相关度 / 去重
 # ---------------------------------------------------------------------------
-def _keyword_selected(row: Dict[str, Any], requested_tokens: Sequence[str]) -> bool:
+def _keyword_selected(row: Dict[str, Any], requested_tokens: Sequence[str], *,
+                      loose: bool = False) -> bool:
     """内容是否被选中关键词召回（source_keyword token 与请求 token 交集）。
 
     支持“报告关键词是采集关键词的子集”：请求 ``示例`` 可命中采集关键词
-    ``示例科技``；同时保留精确匹配。实际文本相关性仍由 ``_keyword_relevant`` 判断。
+    ``示例科技``；同时保留精确匹配。实际文本相关性仍由 ``_keyword_relevant``/匹配器判断。
+
+    ``loose=True`` 时放宽召回：请求词拆出的相邻双字片段命中 source_keyword 即算召回
+    （用于 auto 放宽 / 显式 loose，覆盖「用户自己改写关键词」与采集词不完全一致的情况）。
     """
     if not requested_tokens:
         return True
-    row_tokens = {token.lower() for token in keyword_tokens(row.get("source_keyword"))}
-    if not row_tokens:
+    haystack = str(row.get("source_keyword") or "").strip()
+    if not haystack:
         return True  # 无 source_keyword 时交由文本相关性判断
+    if loose:
+        return bool(_match_loose(requested_tokens, haystack))
+    row_tokens = {token.lower() for token in keyword_tokens(haystack)}
+    if not row_tokens:
+        return True
     requests = [token.lower() for token in requested_tokens if str(token).strip()]
     for request in requests:
         for row_token in row_tokens:
@@ -177,12 +186,133 @@ def _keyword_relevant(row: Dict[str, Any], spec: Dict[str, Any], requested_token
     """文本相关度：请求关键词 token（无请求时用本行 source_keyword token）命中 title/desc/正文/nickname。
 
     采用 ``_text_hit``，因此「关键词 德科外企」能命中正文写「外企德科」的内容。
+    这是 **strict** 口径（等价于 ``_match_strict``），放宽口径见 ``_match_loose``。
     """
     haystack = _haystack(row, spec)
     if not haystack:
         return False
     tokens = requested_tokens or row_tokens
-    return any(_text_hit(token, haystack) for token in tokens)
+    return bool(_match_strict(tokens, haystack))
+
+
+# ---------------------------------------------------------------------------
+# 关键词匹配策略（strict / loose / auto）
+# ---------------------------------------------------------------------------
+#: 关键词语义：``auto``（默认，strict 0 条时自动放宽到片段匹配）/ ``strict`` / ``loose``
+KEYWORD_MODES: Tuple[str, ...] = ("auto", "strict", "loose")
+#: 长关键词（≥3 字）才拆相邻双字片段；2 字词仍按子串匹配（拆了就是单字，噪声太大）
+LONG_KEYWORD_MIN = 3
+#: 放宽结果里最多展示多少个命中片段
+KEYWORD_FRAGMENT_LIMIT = 8
+
+#: 匹配器：``(tokens, haystack) -> 命中的词/片段列表``（空列表 = 不相关）
+KeywordMatcher = Callable[[Sequence[str], str], List[str]]
+
+
+def normalize_keyword_mode(value: Any) -> str:
+    """关键词匹配口径归一化：非法/空值一律回落到 ``auto``。"""
+    text = str(value or "").strip().lower()
+    return text if text in KEYWORD_MODES else "auto"
+
+
+def keyword_fragments(tokens: Sequence[str]) -> List[str]:
+    """把关键词拆成用于放宽匹配的片段：≥3 字拆相邻双字，≤2 字保留原词（去重保序）。
+
+    例：``德科外企`` → ``["德科", "科外", "外企"]``；``示例`` → ``["示例"]``。
+    不做过早的停用词过滤，保持结果可解释（用户能在提示里看到实际用到的片段）。
+    """
+    fragments: List[str] = []
+    for token in tokens:
+        value = str(token or "").strip()
+        if not value:
+            continue
+        pieces = (
+            [value[index : index + 2] for index in range(len(value) - 1)]
+            if len(value) >= LONG_KEYWORD_MIN
+            else [value]
+        )
+        for piece in pieces:
+            if piece and piece not in fragments:
+                fragments.append(piece)
+    return fragments
+
+
+def has_long_keyword(tokens: Sequence[str]) -> bool:
+    """是否存在可以拆片段的「长关键词」（≥3 字）——只有这种情况下 auto 才会放宽。"""
+    return any(len(str(token or "").strip()) >= LONG_KEYWORD_MIN for token in tokens)
+
+
+def _match_strict(tokens: Sequence[str], haystack: str) -> List[str]:
+    """strict 口径：整串命中（``_text_hit`` 含语序容忍）即算，返回命中的关键词。"""
+    haystack_text = str(haystack or "")
+    if not haystack_text:
+        return []
+    return [str(token) for token in tokens if _text_hit(str(token), haystack_text)]
+
+
+def _match_loose(tokens: Sequence[str], haystack: str) -> List[str]:
+    """loose 口径：任一相邻双字片段（≤2 字词用子串）命中即算，返回命中的片段。"""
+    haystack_text = str(haystack or "").lower()
+    if not haystack_text:
+        return []
+    return [frag for frag in keyword_fragments(tokens) if frag.lower() in haystack_text]
+
+
+def _content_row_gate(
+    row: Dict[str, Any],
+    spec: Dict[str, Any],
+    requested_tokens: Sequence[str],
+    matcher: KeywordMatcher,
+    *,
+    loose: bool,
+    window_start_dt: datetime,
+    window_end_dt: datetime,
+) -> Tuple[str, Optional[datetime], List[str]]:
+    """内容行的内层判定：发布时间窗 → source_keyword 召回 → 文本相关（matcher 口径）。
+
+    返回 ``(status, published_at, hits)``，status ∈
+    ``ok / missing_time / outside_window / keyword_filtered / off_brand``；
+    ``hits`` 是本次命中用的词/片段（strict=词，loose=片段），供 quality.keyword_match 汇总。
+    ``loose=True`` 时召回与文本相关都用片段口径（用户自己改写关键词、与采集词不完全一致时也能命中）。
+    """
+    published_at = _row_time(row, spec["time_cols"])
+    if published_at is None:
+        return "missing_time", None, []
+    if not (window_start_dt <= published_at <= window_end_dt):
+        return "outside_window", None, []
+    if not _keyword_selected(row, requested_tokens, loose=loose):
+        return "keyword_filtered", None, []
+    # 文本相关性只看标题/正文/昵称：不要把「source_keyword 命中」当相关，
+    # 否则会引入采集时按关键词搜到、但正文完全无关的帖子（fixture 的 x4 就是这种）。
+    haystack = _haystack(row, spec)
+    tokens = requested_tokens or keyword_tokens(row.get("source_keyword"))
+    hits = matcher(tokens, haystack) if haystack else []
+    if not hits:
+        return "off_brand", None, []
+    return "ok", published_at, hits
+
+
+def _comment_row_gate(
+    row: Dict[str, Any],
+    spec: Dict[str, Any],
+    parent_ids: set,
+    parent_times: Dict[str, datetime],
+) -> Tuple[str, Optional[datetime]]:
+    """评论行的内层判定：父内容在窗口内内容集合中；时间缺失回退父内容发布时间。
+
+    返回 ``(status, published_at)``，status ∈ ``ok / time_fallback / missing_comment_time / unlinked``。
+    """
+    comment_id = _text(row.get(spec["id_col"]))
+    parent_id = _text(row.get(spec["parent_col"]))
+    if not comment_id or not parent_id or parent_id not in parent_ids:
+        return "unlinked", None
+    published_at = _row_time(row, spec["time_cols"])
+    if published_at is None:
+        fallback = parent_times.get(parent_id)
+        if fallback is None:
+            return "missing_comment_time", None
+        return "time_fallback", fallback
+    return "ok", published_at
 
 
 def _dedupe_latest(rows: List[Dict[str, Any]], key_columns: Sequence[str]) -> Tuple[List[Dict[str, Any]], int]:
@@ -207,19 +337,22 @@ def _dedupe_latest(rows: List[Dict[str, Any]], key_columns: Sequence[str]) -> Tu
 # ---------------------------------------------------------------------------
 # 读取窗口数据 → POC NormalizedDataset
 # ---------------------------------------------------------------------------
-def load_report_dataset(
+def _collect_dataset(
     db_path: str,
     *,
     window_start: str,
     window_end: str,
     keywords: Sequence[str] = (),
     platforms: Sequence[str] = DEFAULT_PLATFORMS,
-) -> Tuple[Any, Dict[str, Any]]:
-    """
-    读取发布时间窗口内的数据并构造 POC `NormalizedDataset`。
+    matcher: KeywordMatcher = _match_strict,
+    loose: bool = False,
+) -> Tuple[Any, Dict[str, Any], List[str]]:
+    """按给定**匹配口径**跑一遍「读窗口 + 关键词筛选 + 去重 + 评论关联」。
 
-    返回 `(dataset, quality)`；dataset 的 contents/comments 已经是“窗口 + 关键词相关 + 去重”后的数据，
-    sentiment 暂时全部为 neutral（由后续情感分析写回）。
+    返回 `(dataset, quality, hit_fragments)`；`hit_fragments` 是本遍里实际命中过的
+    词/片段（loose 用，strict 为空），供 ``quality.keyword_match`` 汇总。
+    时间窗与关键词判定抽在 :func:`_content_row_gate` / :func:`_comment_row_gate` 里，
+    两种口径共用同一套流程，只有 matcher 不同。
     """
     poc = load_poc_modules()
     NormalizedDataset = poc["NormalizedDataset"]
@@ -247,6 +380,7 @@ def load_report_dataset(
     missing_url = 0
     content_id_set: Dict[str, set] = {}
     content_time_by_platform: Dict[str, Dict[str, datetime]] = {}
+    hit_fragments: List[str] = []
 
     conn = open_media_db(db_path)
     try:
@@ -267,23 +401,25 @@ def load_report_dataset(
                 content_id = _text(row.get(spec["id_col"]))
                 if not content_id:
                     continue
-                published_at = _row_time(row, spec["time_cols"])
-                if published_at is None:
+                status, published_at, hits = _content_row_gate(
+                    row, spec, requested_tokens, matcher,
+                    loose=loose, window_start_dt=window_start_dt, window_end_dt=window_end_dt,
+                )
+                if status == "missing_time":
                     missing_time += 1
                     continue
-                if not (window_start_dt <= published_at <= window_end_dt):
+                if status == "outside_window":
                     outside_window += 1
                     continue
-                if not _keyword_selected(row, requested_tokens):
+                if status == "keyword_filtered":
                     keyword_filtered += 1
                     continue
-                # 文本相关性用 _text_hit：容忍中文语序（关键词「德科外企」能命中正文写「外企德科」的内容）。
-                # 注意不要放宽成「source_keyword 命中即保留」——那样会把采集时按关键词搜到、
-                # 但正文完全无关的帖子也算进来（fixture 的 x4 就是这种情况，测试会守住）。
-                if not _keyword_relevant(row, spec, requested_tokens,
-                                         keyword_tokens(row.get("source_keyword"))):
+                if status == "off_brand":
                     off_brand_filtered += 1
                     continue
+                for fragment in hits:
+                    if fragment and fragment not in hit_fragments:
+                        hit_fragments.append(fragment)
                 title = _row_title(row, spec)
                 text = _row_text(row, spec)
                 url = _row_url(row, spec)
@@ -333,18 +469,17 @@ def load_report_dataset(
             parent_times = content_time_by_platform.get(code, {})
             for row in deduped:
                 comment_id = _text(row.get(spec["id_col"]))
-                parent_id = _text(row.get(spec["parent_col"]))
-                if not comment_id or not parent_id or parent_id not in parent_ids:
+                status, published_at = _comment_row_gate(row, spec, parent_ids, parent_times)
+                if status == "unlinked":
                     comments_unlinked += 1
                     continue
-                published_at = _row_time(row, spec["time_cols"])
-                if published_at is None:
-                    # 评论时间异常：回退父内容发布时间（保证统计可用），并计数
-                    published_at = parent_times.get(parent_id)
-                    if published_at is None:
-                        missing_comment_time += 1
-                        continue
+                if status == "missing_comment_time":
                     missing_comment_time += 1
+                    continue
+                if status == "time_fallback":
+                    # 评论时间异常：回退父内容发布时间（保证统计可用），并计数
+                    missing_comment_time += 1
+                parent_id = _text(row.get(spec["parent_col"]))
                 text = _text(row.get(spec["text_col"]))
                 like_col = spec.get("like_col")
                 likes = _to_int(row.get(like_col)) if like_col else 0
@@ -424,19 +559,121 @@ def load_report_dataset(
             "comments_unlinked": comments_unlinked,
         },
     }
-    return dataset, dataset.data_quality
+    return dataset, dataset.data_quality, hit_fragments
+
+
+def load_report_dataset(
+    db_path: str,
+    *,
+    window_start: str,
+    window_end: str,
+    keywords: Sequence[str] = (),
+    platforms: Sequence[str] = DEFAULT_PLATFORMS,
+    keyword_mode: str = "auto",
+) -> Tuple[Any, Dict[str, Any]]:
+    """
+    读取发布时间窗口内的数据并构造 POC `NormalizedDataset`。
+
+    返回 `(dataset, quality)`；dataset 的 contents/comments 已经是“窗口 + 关键词相关 + 去重”后的数据，
+    sentiment 暂时全部为 neutral（由后续情感分析写回）。
+
+    ``keyword_mode``（关键词匹配口径）：
+      * ``strict``：现行为，整串匹配 + 中文语序容忍（:func:`_text_hit`）；
+      * ``loose``：长关键词（≥3 字）拆成相邻双字片段，任一片段命中 title/desc/正文/nickname 即算相关；
+        ≤2 字关键词仍按子串匹配；不再先跑 strict；
+      * ``auto``（默认）：先 strict；**若窗口内 strict 命中 0 条且存在 ≥3 字关键词**，自动用 loose 再跑一遍；
+        两次都 0 时保持 strict 结果（``relaxed=False``），由上层 ``no_data_message`` 解释。
+
+    无论哪种口径，``quality["keyword_match"]`` 都会记录实际口径与命中数：
+    ``{mode_requested, mode_used, relaxed, fragments, strict_hits, loose_hits}``。
+    注意：显式 ``loose`` 为了省一次全表扫描不测量 strict 命中数，``strict_hits`` 记 0。
+    """
+    mode_requested = normalize_keyword_mode(keyword_mode)
+    requested_tokens = _unique(
+        token for keyword in keywords for token in keyword_tokens(keyword)
+    )
+
+    if mode_requested == "loose":
+        dataset, quality, fragments = _collect_dataset(
+            db_path,
+            window_start=window_start,
+            window_end=window_end,
+            keywords=keywords,
+            platforms=platforms,
+            matcher=_match_loose,
+            loose=True,
+        )
+        mode_used = "loose"
+        relaxed = True
+        strict_hits = 0
+        loose_hits = len(dataset.contents)
+        if loose_hits == 0:
+            # 放宽后仍然 0 条：口径回落到 strict（结果没有因放宽而变化）
+            mode_used, relaxed, fragments = "strict", False, []
+    else:
+        dataset, quality, _ = _collect_dataset(
+            db_path,
+            window_start=window_start,
+            window_end=window_end,
+            keywords=keywords,
+            platforms=platforms,
+            matcher=_match_strict,
+        )
+        strict_hits = len(dataset.contents)
+        loose_hits = strict_hits
+        mode_used, relaxed, fragments = "strict", False, []
+        if (
+            mode_requested == "auto"
+            and strict_hits == 0
+            and has_long_keyword(requested_tokens)
+        ):
+            loose_dataset, loose_quality, loose_fragments = _collect_dataset(
+                db_path,
+                window_start=window_start,
+                window_end=window_end,
+                keywords=keywords,
+                platforms=platforms,
+                matcher=_match_loose,
+                loose=True,
+            )
+            loose_hits = len(loose_dataset.contents)
+            if loose_hits > 0:
+                dataset, quality = loose_dataset, loose_quality
+                fragments = loose_fragments[:KEYWORD_FRAGMENT_LIMIT]
+                mode_used, relaxed = "loose", True
+
+    quality["keyword_match"] = {
+        "mode_requested": mode_requested,
+        "mode_used": mode_used,
+        "relaxed": relaxed,
+        "fragments": list(fragments),
+        "strict_hits": int(strict_hits),
+        "loose_hits": int(loose_hits),
+    }
+    dataset.data_quality = quality
+    return dataset, quality
 
 
 __all__ = [
+    "KEYWORD_FRAGMENT_LIMIT",
+    "KEYWORD_MODES",
+    "LONG_KEYWORD_MIN",
+    "_comment_row_gate",
+    "_content_row_gate",
     "_dedupe_latest",
     "_haystack",
     "_keyword_relevant",
     "_keyword_selected",
+    "_match_loose",
+    "_match_strict",
     "_row_author",
     "_row_interactions",
     "_row_text",
     "_row_time",
     "_row_title",
     "_row_url",
+    "has_long_keyword",
+    "keyword_fragments",
     "load_report_dataset",
+    "normalize_keyword_mode",
 ]
