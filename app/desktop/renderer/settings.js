@@ -559,9 +559,9 @@
             switchHtml('data-quiet-enabled', q.enabled, '静默时段', '默认 22:00–08:00；error 级事件默认可穿透') +
           '</div>' +
           '<div class="quiet-row">' +
-            '<input class="input input-sm" type="time" id="quiet-start" data-quiet-start value="' + esc(q.start) + '" aria-label="静默开始时间">' +
+            '<input class="input input-sm" type="time" id="quiet-start" data-quiet-start value="' + esc(q.start) + '" aria-label="静默开始时间" title="24 小时制，格式 HH:MM（点击右侧时钟选择）">' +
             '<span class="quiet-sep">至</span>' +
-            '<input class="input input-sm" type="time" id="quiet-end" data-quiet-end value="' + esc(q.end) + '" aria-label="静默结束时间">' +
+            '<input class="input input-sm" type="time" id="quiet-end" data-quiet-end value="' + esc(q.end) + '" aria-label="静默结束时间" title="24 小时制，格式 HH:MM；跨零点（如 22:00 至 08:00）按跨天区间处理">' +
             '<select class="select input-sm quiet-sev" id="quiet-severity" data-quiet-severity aria-label="静默抑制级别">' +
               '<option value="info"' + (q.severity === 'info' ? ' selected' : '') + '>仅抑制 info</option>' +
               '<option value="warn"' + (q.severity === 'warn' ? ' selected' : '') + '>抑制 info + warn（error 穿透）</option>' +

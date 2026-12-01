@@ -398,7 +398,7 @@
   var PAGE_META = {
     accounts: { title: '平台账号', sub: '扫码登录平台账号，用于后续采集' },
     tasks: { title: '采集任务', sub: '按关键词采集平台内容与评论，支持任务进度、实时日志与 Excel 导出' },
-    reports: { title: '报告中心', sub: '基于本机采集数据生成舆情周报，支持 AI 叙述、本地兜底、历史版本与修订' },
+    reports: { title: '报告中心', sub: '基于本机采集数据生成舆情报告，支持 AI 叙述、本地兜底、历史版本与修订' },
     settings: { title: '设置', sub: '模型 API、通知推送、账号池策略与关于本应用' }
   };
 
@@ -536,6 +536,7 @@
     viewEl.innerHTML = '';
     try {
       view.render(viewEl);
+      enhanceSelects(viewEl);
       focusMain(viewEl);
       playViewEnter(viewEl, page);
     } catch (e) {
@@ -548,6 +549,36 @@
   FS.refreshCurrent = function () {
     if (FS.currentView && FS.currentView.refresh) FS.currentView.refresh();
   };
+
+  /* ======================================================================
+     自定义下拉：把原生 select 包成自绘控件（select.js）
+     - 页面渲染后显式增强一次（确定性），动态插入的 select 由 MutationObserver 兜底
+     ====================================================================== */
+  function enhanceSelects(root) {
+    if (!FS.select || typeof FS.select.enhance !== 'function') return;
+    try {
+      FS.select.enhance(root || document);
+    } catch (e) {
+      /* 增强失败不影响页面本身 */
+    }
+  }
+  var selectObserverTimer = 0;
+  function startSelectAutoEnhance() {
+    enhanceSelects(document.body);
+    if (typeof MutationObserver !== 'function' || !FS.select) return;
+    var observer = new MutationObserver(function () {
+      if (selectObserverTimer) return;
+      selectObserverTimer = window.setTimeout(function () {
+        selectObserverTimer = 0;
+        enhanceSelects(document.body);
+      }, 80);
+    });
+    observer.observe(document.body, { childList: true, subtree: true });
+    FS.selectObserver = observer;
+  }
+  /** 供页面模块在「不重建整页、只换一块 DOM」后主动调用 */
+  FS.enhanceSelects = enhanceSelects;
+  FS.startSelectAutoEnhance = startSelectAutoEnhance;
 
   /* ======================================================================
      引导页：服务未就绪（不白屏）
@@ -666,6 +697,8 @@
     FS.setPageMeta();
     FS.renderTopbar();
     FS.setSidebarService();
+    /* 自定义下拉：先启动观察器，之后任何页面/弹窗插入的原生 select 都会被自动增强 */
+    if (typeof startSelectAutoEnhance === 'function') startSelectAutoEnhance();
 
     if (!window.fsapi || previewRequested()) {
       // 静态预览：无 Electron preload（或 ?preview=1 强制预览）→ 动态加载本地 Mock 适配器
