@@ -120,6 +120,18 @@ jobs:
           npm_config_registry: https://registry.npmmirror.com
         run: npm ci
 
+      # 与 release.yml 一致：electron 的 postinstall 偶尔不落二进制，e2e 启动前显式补一次
+      - name: Ensure Electron binary
+        shell: pwsh
+        working-directory: app/desktop
+        run: |
+          $exe = Join-Path (Get-Location) 'node_modules\electron\dist\electron.exe'
+          if (Test-Path $exe) { Write-Host "[OK] electron 二进制已就绪"; exit 0 }
+          Write-Host '[WARN] 未找到 electron 二进制，改用手动安装'
+          node node_modules/electron/install.js
+          if ($LASTEXITCODE -ne 0) { throw "electron install.js 失败（exit $LASTEXITCODE）" }
+          if (-not (Test-Path $exe)) { throw "install.js 执行后仍无 electron.exe：$exe" }
+
       - name: Run e2e smoke (no sidecar)
         shell: pwsh
         run: pwsh -File app/scripts/e2e/run_e2e.ps1 -NoSidecar
