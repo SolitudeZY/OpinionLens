@@ -174,13 +174,37 @@
   }
   function render() {
     if (!viewEl) return;
+    var keep = captureKeepScroll(viewEl);
     viewEl.innerHTML =
       '<div class="settings-layout">' +
         '<nav class="settings-nav" role="tablist" aria-orientation="vertical" aria-label="设置分类">' + navItemsHtml() + '</nav>' +
         '<div class="settings-main" id="settings-main">' + panelHtml(state.tab) + '</div>' +
       '</div>';
+    restoreKeepScroll(viewEl, keep);
     applyPanelEnter(viewEl.querySelector('#settings-main'));
     ensureLoaded(state.tab, false);
+  }
+  /**
+   * 局部滚动位置保持：面板整块重建时，带 data-keep-scroll="key" 的元素 scrollTop 会被清零
+   * （更新说明滚到一半又被弹回顶部就是这么来的）。重建前后按 key 存取即可。
+   */
+  function captureKeepScroll(root) {
+    var map = {};
+    if (!root || !root.querySelectorAll) return map;
+    var list = root.querySelectorAll('[data-keep-scroll]');
+    for (var i = 0; i < list.length; i += 1) {
+      var key = list[i].getAttribute('data-keep-scroll');
+      if (key) map[key] = list[i].scrollTop;
+    }
+    return map;
+  }
+  function restoreKeepScroll(root, map) {
+    if (!root || !map) return;
+    Object.keys(map).forEach(function (key) {
+      if (!map[key]) return;
+      var el = root.querySelector('[data-keep-scroll="' + key + '"]');
+      if (el) el.scrollTop = map[key];
+    });
   }
   /** tab 切换 / 首次渲染的入场动画钩子：类名在面板根节点上，动画由 styles.css 的 .panel-enter 提供 */
   var panelEnterPending = true;
@@ -193,7 +217,9 @@
   function renderPanel() {
     var box = viewEl && viewEl.querySelector('#settings-main');
     if (!box) { if (viewEl) render(); return; }
+    var keep = captureKeepScroll(box);
     box.innerHTML = panelHtml(state.tab);
+    restoreKeepScroll(box, keep);
     applyPanelEnter(box);
   }
   function renderPanelIfActive(tab) {
@@ -860,12 +886,33 @@
     var n = FS.ui.numOr(bytes, 0);
     return n > 0 ? (n / 1048576).toFixed(1) + ' MB' : '0.0 MB';
   }
-  function progressBarHtml(percent, text) {
+  function progressBarHtml(percent, text, attrs) {
     var pct = (percent === null || percent === undefined) ? null : Math.max(0, Math.min(100, FS.ui.numOr(percent, 0)));
-    return '<div class="progress-wrap" style="display:flex;flex-direction:column;gap:6px;margin-top:12px">' +
+    return '<div class="progress-wrap" style="display:flex;flex-direction:column;gap:6px;margin-top:12px"' + (attrs ? ' ' + attrs : '') + '>' +
       '<div class="progress"><div class="progress-bar' + (pct === null ? ' is-striped' : '') + '" style="width:' + (pct === null ? 100 : pct) + '%"></div></div>' +
       '<div class="field-hint">' + esc(FS.ui.strOr(text, '')) + (pct === null ? '' : ' · ' + pct + '%') + '</div>' +
     '</div>';
+  }
+  /** 下载进度文案（标记与定点更新共用，避免两处格式不一致） */
+  function downloadProgressText() {
+    var p = state.update.progress;
+    if (!p) return '准备下载…';
+    return '已下载 ' + fmtMB(p.received) + (p.total ? ' / ' + fmtMB(p.total) : '');
+  }
+  /** 定点更新进度条：只改宽度与文字，不重建面板（说明区 scrollTop / 焦点都不会丢） */
+  function paintUpdateProgress() {
+    var box = viewEl && viewEl.querySelector('[data-update-progress]');
+    if (!box) return false;
+    var p = state.update.progress || {};
+    var pct = (p.percent === null || p.percent === undefined) ? null : Math.max(0, Math.min(100, FS.ui.numOr(p.percent, 0)));
+    var bar = box.querySelector('.progress-bar');
+    var hint = box.querySelector('.field-hint');
+    if (bar && pct !== null) {
+      bar.classList.remove('is-striped');
+      bar.style.width = pct + '%';
+    }
+    if (hint) hint.textContent = downloadProgressText() + (pct === null ? '' : ' · ' + pct + '%');
+    return true;
   }
   function updateSourceLabel(source) {
     if (source === 'api') return 'GitHub API';
@@ -1024,8 +1071,9 @@
           ' · 来源：' + esc(updateSourceLabel(r.source)) + '</span>' +
       '</div>';
       if (r.notes) {
-        body += '<pre class="update-notes" style="margin:10px 0 0;max-height:170px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font-family:inherit;font-size:12px;line-height:1.65;color:var(--ink-2);background:var(--surface-2);border:1px solid var(--line-soft);border-radius:var(--r-md);padding:10px 12px">' +
-          esc(String(r.notes).slice(0, 8000)) + '</pre>';
+        var notesText = String(r.notes).slice(0, 12000);
+        var notesHtml = (FS.md && typeof FS.md.render === 'function') ? FS.md.render(notesText) : esc(notesText);
+        body += '<div class="update-notes md-body" data-keep-scroll="update-notes">' + notesHtml + '</div>';
       }
       var dl = r.download || null;
       var btns = '';
@@ -1049,9 +1097,7 @@
     }
     if (u.downloading) {
       var p = u.progress;
-      body += progressBarHtml(p ? p.percent : null, p
-        ? '已下载 ' + fmtMB(p.received) + (p.total ? ' / ' + fmtMB(p.total) : '')
-        : '准备下载…');
+      body += progressBarHtml(p ? p.percent : null, downloadProgressText(), 'data-update-progress="update"');
     }
     if (u.installing) {
       body += '<div style="margin-top:12px;display:flex;align-items:center;gap:8px">' +
@@ -2001,6 +2047,16 @@
         if (!p) return;
         var percent = (p.percent === null || p.percent === undefined) ? null : FS.ui.numOr(p.percent, 0);
         state.update.progress = { received: FS.ui.numOr(p.received, 0), total: FS.ui.numOr(p.total, 0), percent: percent };
+        /* 首选定点更新进度条：不重建面板，更新说明的 scrollTop / 焦点都不会被重置 */
+        if (paintUpdateProgress()) return;
+        /* 兜底：进度条不在 DOM 里时才整块重渲染，并按「500ms 或 1%」节流 */
+        var st = state.update;
+        var now = Date.now();
+        var pct = percent === null ? -1 : percent;
+        var lastPct = (st.progressRenderedPct === undefined) ? -1 : st.progressRenderedPct;
+        if (now - (st.progressRenderedAt || 0) < 500 && Math.abs(pct - lastPct) < 1 && pct !== 100) return;
+        st.progressRenderedAt = now;
+        st.progressRenderedPct = pct;
         renderPanelIfActive('about');
       });
       unsubUpdateProgress = typeof off === 'function' ? off : null;

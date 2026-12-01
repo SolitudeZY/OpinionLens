@@ -15,7 +15,7 @@
 
 'use strict';
 
-const { app, BrowserWindow, Menu, dialog, ipcMain, shell } = require('electron');
+const { app, BrowserWindow, Menu, dialog, ipcMain, shell, net } = require('electron');
 const { spawn, spawnSync } = require('node:child_process');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
@@ -1132,6 +1132,88 @@ function downloadToFile(url, destPath, onProgress, timeoutMs = UPDATE_DOWNLOAD_T
   });
 }
 
+/**
+ * 用 Chromium 网络栈下载（HTTP/2、系统代理、TLS 会话与连接复用 —— 和浏览器同一套链路）。
+ * - redirect: 'manual'，每一跳都校验 host（isAllowedDownloadUrl），越界直接 abort；
+ * - 进度用 content-length 计算；写文件仍是 fs.createWriteStream；
+ * - 完成后校验实际字节数与 content-length 一致，不一致视为失败（由调用方回退 https 实现）。
+ */
+function downloadToFileNet(url, destPath, onProgress, timeoutMs = UPDATE_DOWNLOAD_TIMEOUT_MS) {
+  return new Promise((resolve, reject) => {
+    if (!net || typeof net.request !== 'function') {
+      reject(new Error('Electron net 不可用'));
+      return;
+    }
+    let settled = false;
+    let received = 0;
+    let expected = 0;
+    let out = null;
+    let request = null;
+    const timer = setTimeout(() => fail(new Error(`下载超时（${timeoutMs}ms）`)), timeoutMs);
+
+    function fail(error) {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { if (out) out.destroy(); } catch (_) { /* ignore */ }
+      try { if (request) request.abort(); } catch (_) { /* ignore */ }
+      reject(error);
+    }
+    function done() {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (expected > 0 && received !== expected) {
+        try { fs.rmSync(destPath, { force: true }); } catch (_) { /* ignore */ }
+        reject(new Error(`下载不完整（${received}/${expected} 字节）`));
+        return;
+      }
+      resolve({ path: destPath, size: received, total: expected });
+    }
+
+    try {
+      request = net.request({ url, redirect: 'manual', headers: { 'User-Agent': userAgent() } });
+    } catch (error) {
+      fail(error);
+      return;
+    }
+
+    request.on('redirect', (_statusCode, _method, redirectUrl) => {
+      if (!isAllowedDownloadUrl(redirectUrl)) {
+        appendMainLog(`下载重定向到非白名单域名，已中止：${String(redirectUrl).slice(0, 120)}`);
+        fail(new Error('下载被重定向到不允许的域名'));
+        return;
+      }
+      request.followRedirect();
+    });
+
+    request.on('response', (res) => {
+      if (settled) return;
+      const status = res.statusCode || 0;
+      if (status < 200 || status >= 300) {
+        fail(new Error(`HTTP ${status}`));
+        return;
+      }
+      const rawLen = res.headers && res.headers['content-length'];
+      const lenText = Array.isArray(rawLen) ? rawLen[0] : rawLen;
+      expected = Number(lenText) || 0;
+      out = fs.createWriteStream(destPath);
+      out.on('error', fail);
+      out.on('finish', done);
+      res.on('data', (chunk) => {
+        received += chunk.length;
+        try { onProgress(received, expected); } catch (_) { /* 进度回调失败不影响下载 */ }
+      });
+      res.on('error', fail);
+      res.on('aborted', () => fail(new Error('下载连接被中止')));
+      res.pipe(out);
+    });
+
+    request.on('error', fail);
+    request.end();
+  });
+}
+
 function isAllowedDownloadUrl(raw) {
   try {
     const parsed = new URL(String(raw || ''));
@@ -1300,19 +1382,30 @@ function registerIpc() {
     }
     const sender = event.sender;
     let lastSent = 0;
+    const onProgress = (received, total) => {
+      const now = Date.now();
+      if (now - lastSent < 200 && received !== total) return;
+      lastSent = now;
+      try {
+        sender.send('app:updateProgress', {
+          received,
+          total,
+          percent: total > 0 ? Math.min(100, Math.round((received / total) * 100)) : null,
+        });
+      } catch (_) { /* 窗口已关闭 */ }
+    };
     try {
-      const result = await downloadToFile(url, destPath, (received, total) => {
-        const now = Date.now();
-        if (now - lastSent < 200 && received !== total) return;
-        lastSent = now;
-        try {
-          sender.send('app:updateProgress', {
-            received,
-            total,
-            percent: total > 0 ? Math.min(100, Math.round((received / total) * 100)) : null,
-          });
-        } catch (_) { /* 窗口已关闭 */ }
-      });
+      /* 优先走 Chromium 网络栈（HTTP/2 + 系统代理 + 连接复用）；失败再回退到 Node https */
+      let result = null;
+      let via = 'net';
+      try {
+        result = await downloadToFileNet(url, destPath, onProgress);
+      } catch (netError) {
+        via = 'https';
+        appendMainLog(`Chromium 网络栈下载失败（${netError.message}），回退到 https 实现`);
+        try { fs.rmSync(destPath, { force: true }); } catch (_) { /* ignore */ }
+        result = await downloadToFile(url, destPath, onProgress);
+      }
       // 基础校验：Windows 安装包必须是 PE（MZ 头），防止把错误页保存成 exe
       const head = Buffer.alloc(2);
       const fd = fs.openSync(destPath, 'r');
@@ -1321,7 +1414,7 @@ function registerIpc() {
         fs.rmSync(destPath, { force: true });
         return { ok: false, error: '下载内容不是有效的 Windows 安装包（可能被网络代理拦截）' };
       }
-      appendMainLog(`更新包下载完成：${destPath}（${(result.size / 1048576).toFixed(1)} MB）`);
+      appendMainLog(`更新包下载完成：${destPath}（${(result.size / 1048576).toFixed(1)} MB，via=${via}）`);
       return { ok: true, path: destPath, size: result.size };
     } catch (error) {
       appendMainLog(`更新包下载失败：${error.message}`);
