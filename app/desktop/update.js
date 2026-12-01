@@ -85,4 +85,67 @@ function pickInstallerAsset(assets, versionHint) {
   return candidates[0];
 }
 
-module.exports = { normalizeVersion, compareVersions, isNewer, pickInstallerAsset };
+/** 自动检查更新的默认间隔（每天最多一次） */
+const AUTO_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * 版本号「归一化键」：去 v/V 前缀、去 build 元数据、去空白，仅保留 core 与预发布段。
+ * 用于 update-state.json 里的 skippedVersion / lastSeenVersion（大小写与 v 前缀不敏感）。
+ * @param {string} raw
+ * @returns {string} 例如 'V0.7.1+build' → '0.7.1'；非法输入 → ''
+ */
+function versionKey(raw) {
+  const text = String(raw == null ? '' : raw).trim();
+  if (!text || !/\d/.test(text)) return '';
+  const normalized = normalizeVersion(text);
+  const core = normalized.core.slice(0, 3).map((n) => String(n)).join('.');
+  return normalized.pre ? `${core}-${normalized.pre}` : core;
+}
+
+/**
+ * 是否该做自动检查更新。
+ * - enabled === false（用户关掉自动检查）→ 不查；
+ * - 从未检查过（lastCheckAt 缺省/0）→ 查；
+ * - 距上次检查已满 intervalMs（默认 24h）→ 查；
+ * - 时钟回拨（now < lastCheckAt）→ 查一次，避免「永远不查」。
+ * @param {{enabled?:boolean, lastCheckAt?:number, now?:number, intervalMs?:number}} [options]
+ * @returns {boolean}
+ */
+function shouldAutoCheck(options) {
+  const opts = options || {};
+  if (opts.enabled === false) return false;
+  const rawInterval = Number(opts.intervalMs);
+  const interval = Number.isFinite(rawInterval) && rawInterval > 0 ? rawInterval : AUTO_CHECK_INTERVAL_MS;
+  const last = Number(opts.lastCheckAt);
+  if (!Number.isFinite(last) || last <= 0) return true;
+  const rawNow = Number(opts.now);
+  const now = Number.isFinite(rawNow) ? rawNow : Date.now();
+  if (now < last) return true;
+  return now - last >= interval;
+}
+
+/**
+ * 有更新但该版本已被用户跳过 → 不算「可操作」（不弹提示、不亮一键更新按钮）。
+ * 比较前统一归一化：'V0.7.1' 与 'v0.7.1+build' 视为同一版本。
+ * @param {string} latestTag
+ * @param {string} [skippedVersion]
+ * @returns {boolean}
+ */
+function isActionable(latestTag, skippedVersion) {
+  const latest = versionKey(latestTag);
+  if (!latest) return false;
+  const skipped = versionKey(skippedVersion);
+  if (!skipped) return true;
+  return compareVersions(latest, skipped) !== 0;
+}
+
+module.exports = {
+  normalizeVersion,
+  compareVersions,
+  isNewer,
+  pickInstallerAsset,
+  versionKey,
+  shouldAutoCheck,
+  isActionable,
+  AUTO_CHECK_INTERVAL_MS,
+};

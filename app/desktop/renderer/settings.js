@@ -79,7 +79,9 @@
     },
     update: {
       checking: false, result: null, error: '', downloading: false, progress: null,
-      downloadedPath: '', downloadedSize: 0, checkedAt: '', dismissed: false
+      downloadedPath: '', downloadedSize: 0, checkedAt: '', dismissed: false,
+      /** 自动检查：null = 未知（未读到状态），true/false = 开关状态；latest = 自动检查发现的更新 */
+      auto: null, latest: null, skipped: '', installing: false, stateLoaded: false, dryRun: false
     },
     datadir: { migrating: false, progress: null, error: '', picking: false },
     lastLoadedAt: null
@@ -209,6 +211,7 @@
     if (tab === 'model') loadModel(force);
     else if (tab === 'notify') loadNotify(force);
     else if (tab === 'pool') loadPool(force);
+    else if (tab === 'about') loadUpdateState(force);
   }
 
   /* ---------- 模型 API ---------- */
@@ -871,17 +874,21 @@
   }
   function updateResultText(u) {
     if (u.checking) return '检查中…';
-    if (u.error && !u.result) return '检查失败';
-    if (!u.result) return '未检查';
-    if (u.result.hasUpdate === true) return '发现新版本 v' + FS.ui.strOr(u.result.latest, '—');
-    return '已是最新（v' + FS.ui.strOr(u.result.latest, '—') + '）';
+    if (u.installing) return '正在安装…';
+    var r = effectiveUpdate();
+    if (u.error && !r) return '检查失败';
+    if (!r) return u.skipped ? '已跳过 v' + u.skipped : '未检查';
+    if (r.hasUpdate === true) return '发现新版本 v' + FS.ui.strOr(r.latest, '—');
+    return '已是最新（v' + FS.ui.strOr(r.latest, '—') + '）';
   }
   function updateStateChip(u) {
+    if (u.installing) return '<span class="chip chip-warn"><span class="spinner"></span>安装中</span>';
     if (u.downloading) return '<span class="chip chip-warn"><span class="spinner"></span>下载中</span>';
     if (u.checking) return '<span class="chip chip-warn"><span class="spinner"></span>检查中</span>';
-    if (u.error) return u.result ? FS.ui.chip('更新失败', 'neg', 'alert') : FS.ui.chip('检查失败', 'neg', 'alert');
-    if (!u.result) return FS.ui.chip('未检查', 'muted');
-    if (u.result.hasUpdate === true) return FS.ui.chip('有新版本', 'accent', 'download');
+    var r = effectiveUpdate();
+    if (u.error && !r) return FS.ui.chip('检查失败', 'neg', 'alert');
+    if (!r) return u.skipped ? FS.ui.chip('已跳过更新', 'muted') : FS.ui.chip('未检查', 'muted');
+    if (r.hasUpdate === true) return FS.ui.chip('有新版本', 'accent', 'download');
     return FS.ui.chip('已是最新', 'pos', 'check');
   }
   function dataStoreCardHtml() {
@@ -929,10 +936,57 @@
       '<div class="card-body">' + body + '</div>' +
     '</section>';
   }
+  /** 读取自动检查状态（开关 / 上次检查 / 跳过版本 / 最近一次自动检查结果） */
+  function loadUpdateState(force) {
+    var st = state.update;
+    if (!force && st.stateLoaded) return;
+    if (!hasApi('getUpdateState')) { st.stateLoaded = true; return; }
+    window.fsapi.getUpdateState().then(function (res) {
+      var out = res || {};
+      st.stateLoaded = true;
+      st.auto = out.autoCheckEnabled !== false;
+      st.skipped = FS.ui.strOr(out.skippedVersion, '');
+      st.dryRun = !!out.dryRun;
+      var lastAt = FS.ui.numOr(out.lastCheckAt, 0);
+      if (lastAt > 0 && !st.checkedAt) st.checkedAt = new Date(lastAt).toISOString();
+      if (out.latest && out.latest.hasUpdate === true) st.latest = out.latest;
+      if (state.tab === 'about' && FS.currentView === FS.views.settings) renderPanel();
+    }).catch(function (err) {
+      st.stateLoaded = true;
+      FS.lastError = FS.errText(err, '读取更新状态失败');
+    });
+  }
+  /** 自动检查发现可操作更新时主进程推过来：只更新卡片，不弹窗打扰 */
+  function onUpdateAvailableEvent(payload) {
+    if (!payload) return;
+    var st = state.update;
+    st.latest = {
+      current: FS.ui.strOr(payload.current, FS.versionLabel()),
+      latest: FS.ui.strOr(payload.latest, ''),
+      tag: FS.ui.strOr(payload.tag, ''),
+      hasUpdate: true,
+      actionable: true,
+      notes: FS.ui.strOr(payload.notes, ''),
+      releaseUrl: FS.ui.strOr(payload.releaseUrl, ''),
+      download: payload.download || null,
+      source: FS.ui.strOr(payload.source, ''),
+      auto: true
+    };
+    st.checkedAt = new Date().toISOString();
+    if (state.tab === 'about' && FS.currentView === FS.views.settings) renderPanel();
+  }
+  /** 卡片要展示的「当前更新」：手动检查优先，其次自动检查的结果 */
+  function effectiveUpdate() {
+    var st = state.update;
+    if (st.result) return st.result;
+    if (st.latest && st.latest.hasUpdate === true) return st.latest;
+    return null;
+  }
+
   function updateCardHtml() {
     var u = state.update;
     var info = FS.info || {};
-    var busy = u.checking || u.downloading || state.datadir.migrating;
+    var busy = u.checking || u.downloading || u.installing || state.datadir.migrating;
     var apiReady = hasApi('checkUpdate');
     var body = '<div class="about-grid">' +
       aboutRowHtml('当前版本', 'v' + FS.versionLabel(), true) +
@@ -940,6 +994,13 @@
       aboutRowHtml('检查结果', updateResultText(u)) +
       aboutRowHtml('发布来源', 'GitHub Release' + (info.updateRepo ? ' · ' + info.updateRepo : '')) +
     '</div>';
+    /* 自动检查开关（启动时每天最多一次；只提示不打扰） */
+    if (hasApi('setAutoUpdate')) {
+      body += '<div class="update-auto-row">' +
+        switchHtml('data-auto-update', u.auto !== false, '启动时自动检查更新', '每天最多一次，只在这里提示，不弹窗') +
+        (u.skipped ? '<span class="field-hint">已跳过 v' + esc(u.skipped) + '</span>' : '') +
+      '</div>';
+    }
     if (!apiReady) {
       body += '<p class="field-hint" style="margin-top:10px">桌面端可用（静态预览 / 浏览器直开时不支持检查更新与下载安装包）。</p>';
     }
@@ -947,7 +1008,7 @@
       body += '<div style="margin-top:12px">' + FS.ui.bannerHtml('neg', 'alert', u.result ? '更新操作失败' : '检查更新失败', esc(u.error),
         '<button class="btn btn-sm btn-ghost" data-settings-act="check-update"' + (busy ? ' disabled' : '') + '>' + FS.icon('refresh') + '重试</button>') + '</div>';
     }
-    var r = u.result;
+    var r = effectiveUpdate();
     if (r && r.hasUpdate === false) {
       body += '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:14px">' +
         FS.ui.chip('已是最新版本 v' + FS.ui.strOr(r.latest, FS.versionLabel()), 'pos', 'check') +
@@ -957,29 +1018,33 @@
     if (r && r.hasUpdate === true) {
       body += '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:14px">' +
         FS.ui.chip('发现新版本 v' + FS.ui.strOr(r.latest, '—'), 'accent', 'download') +
+        (r.auto ? '<span class="chip chip-muted">自动检查</span>' : '') +
         '<span class="field-hint">当前 v' + esc(FS.ui.strOr(r.current, FS.versionLabel())) + ' → 最新 v' + esc(FS.ui.strOr(r.latest, '—')) +
           (r.publishedAt ? ' · 发布于 ' + esc(FS.fmtDateTime(r.publishedAt)) : '') +
           ' · 来源：' + esc(updateSourceLabel(r.source)) + '</span>' +
       '</div>';
-      if (!u.dismissed && r.notes) {
+      if (r.notes) {
         body += '<pre class="update-notes" style="margin:10px 0 0;max-height:170px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font-family:inherit;font-size:12px;line-height:1.65;color:var(--ink-2);background:var(--surface-2);border:1px solid var(--line-soft);border-radius:var(--r-md);padding:10px 12px">' +
           esc(String(r.notes).slice(0, 8000)) + '</pre>';
       }
       var dl = r.download || null;
       var btns = '';
-      if (r.releaseUrl) {
+      if (dl && dl.url) {
+        btns += '<button class="btn btn-primary" data-settings-act="install-update"' + (busy ? ' disabled' : '') + '>' +
+          FS.icon('download') + (u.installing ? '正在安装…' : (u.downloading ? '下载中…' : '立即更新并重启')) + '</button>';
+      } else if (r.releaseUrl) {
         btns += '<button class="btn btn-primary" data-settings-act="open-release"' + (busy ? ' disabled' : '') + '>' + FS.icon('external') + '打开发布页</button>';
       }
-      if (dl && dl.url && !u.dismissed) {
-        btns += '<button class="btn btn-ghost" data-settings-act="download-update"' + (busy ? ' disabled' : '') + '>' +
-          FS.icon('download') + (u.downloading ? '下载中…' : '下载并安装…') + '</button>';
+      if (r.releaseUrl && dl && dl.url) {
+        btns += '<button class="btn btn-ghost" data-settings-act="open-release"' + (busy ? ' disabled' : '') + '>' + FS.icon('external') + '打开发布页</button>';
       }
-      if (!u.dismissed) {
-        btns += '<button class="btn btn-quiet" data-settings-act="dismiss-update">暂不更新</button>';
+      if (hasApi('skipUpdate')) {
+        btns += '<button class="btn btn-quiet" data-settings-act="skip-update"' + (busy ? ' disabled' : '') + '>跳过此版本</button>';
       }
       body += '<div class="settings-actions actions-left">' + btns + '</div>';
       if (dl && dl.size) {
-        body += '<p class="field-hint" style="margin-top:8px">安装包：' + esc(FS.ui.strOr(dl.name, 'OpinionLens-Setup.exe')) + ' · ' + fmtMB(dl.size) + '</p>';
+        body += '<p class="field-hint" style="margin-top:8px">安装包：' + esc(FS.ui.strOr(dl.name, 'OpinionLens-Setup.exe')) + ' · ' + fmtMB(dl.size) +
+          ' · 一键更新会静默安装并自动重启（旧版本数据保留）</p>';
       }
     }
     if (u.downloading) {
@@ -988,21 +1053,25 @@
         ? '已下载 ' + fmtMB(p.received) + (p.total ? ' / ' + fmtMB(p.total) : '')
         : '准备下载…');
     }
-    if (u.downloadedPath) {
+    if (u.installing) {
+      body += '<div style="margin-top:12px;display:flex;align-items:center;gap:8px">' +
+        '<span class="chip chip-warn"><span class="spinner"></span>正在安装</span>' +
+        '<span class="field-hint">应用将自动退出并重启，请勿手动关闭窗口。</span>' +
+      '</div>';
+    }
+    if (u.downloadedPath && !u.installing) {
       body += '<div class="settings-actions actions-left">' +
         FS.ui.chip('已下载（' + fmtMB(u.downloadedSize) + '）', 'pos', 'check') +
-        '<button class="btn btn-primary" data-settings-act="run-installer"' + (busy ? ' disabled' : '') + '>' + FS.icon('play') + '运行安装包</button>' +
+        '<button class="btn btn-ghost" data-settings-act="install-update"' + (busy ? ' disabled' : '') + '>' + FS.icon('play') + '立即安装' + (u.dryRun ? '（dry-run）' : '') + '</button>' +
+        '<button class="btn btn-quiet" data-settings-act="run-installer"' + (busy ? ' disabled' : '') + '>' + FS.icon('external') + '打开安装向导</button>' +
       '</div>';
     }
     if (r && r.warning) {
       body += '<p class="field-hint" style="margin-top:10px">' + esc(r.warning) + '</p>';
     }
-    if (r && u.dismissed) {
-      body += '<p class="field-hint" style="margin-top:10px">已收起本次更新提示；需要查看时点「检查更新」。</p>';
-    }
     return '<section class="card">' +
       '<div class="card-head"><div class="card-title">' + FS.icon('download') + '软件更新' +
-        '<span class="sub">GitHub Release · 安装版可用</span></div>' +
+        '<span class="sub">GitHub Release · 一键更新</span></div>' +
         '<div class="card-tools">' + updateStateChip(u) +
           '<button class="btn btn-sm btn-ghost" data-settings-act="check-update"' + (busy || !apiReady ? ' disabled' : '') + '>' +
             FS.icon('refresh') + (u.checking ? '检查中…' : '检查更新') + '</button>' +
@@ -1977,9 +2046,9 @@
       renderPanelIfActive('about');
     });
   }
-  function downloadUpdatePackage() {
+  function downloadUpdatePackage(onDone) {
     var st = state.update;
-    var r = st.result;
+    var r = effectiveUpdate();
     var dl = r && r.download ? r.download : null;
     if (!dl || !dl.url) {
       FS.toast({ tone: 'warn', title: '没有可下载的安装包', text: '请到发布页手动下载。' });
@@ -2003,7 +2072,12 @@
       }
       st.downloadedPath = FS.ui.strOr(out.path, '');
       st.downloadedSize = FS.ui.numOr(out.size, FS.ui.numOr(dl.size, 0));
-      FS.toast({ tone: 'success', title: '安装包已下载', text: fmtMB(st.downloadedSize) + '，可点「运行安装包」继续。' });
+      if (st.downloadedPath && typeof onDone === 'function') {
+        stopUpdateProgress();
+        onDone(st.downloadedPath);
+        return;
+      }
+      FS.toast({ tone: 'success', title: '安装包已下载', text: fmtMB(st.downloadedSize) + '，可点「立即安装」继续。' });
     }).catch(function (err) {
       st.error = FS.errText(err, '下载安装包失败');
       FS.toast({ tone: 'error', title: '下载安装包失败', text: st.error });
@@ -2011,6 +2085,96 @@
       st.downloading = false;
       st.progress = null;
       stopUpdateProgress();
+      renderPanelIfActive('about');
+    });
+  }
+  /** 一键更新：未下载先下载 → app:runUpdateInstaller {silent:true} → 应用自动退出并重启 */
+  function installUpdate() {
+    var st = state.update;
+    if (st.installing || st.downloading) return;
+    var r = effectiveUpdate();
+    if (!r || r.hasUpdate !== true) { FS.toast({ tone: 'warn', title: '当前没有可安装的新版本', text: '先点「检查更新」看看。' }); return; }
+    if (!hasApi('runUpdateInstaller')) { previewApiToast('当前环境不支持一键更新'); return; }
+    var runSilent = function (filePath) {
+      st.installing = true;
+      st.error = '';
+      renderPanelIfActive('about');
+      window.fsapi.runUpdateInstaller(filePath, { silent: true }).then(function (res) {
+        var out = res || {};
+        if (out.ok === false) {
+          st.installing = false;
+          st.error = FS.ui.strOr(out.error, '启动静默安装失败');
+          FS.toast({
+            tone: 'error',
+            title: '一键更新失败',
+            text: st.error + '。可点「打开发布页」手动下载安装。',
+            duration: 8000
+          });
+          renderPanelIfActive('about');
+          return;
+        }
+        FS.toast({
+          tone: 'success',
+          title: out.dryRun ? '（dry-run）已跳过真实安装' : '正在安装，应用将自动重启…',
+          text: out.dryRun ? 'dry-run 模式只验证参数与流程，没有运行安装包。' : '安装完成后会自动打开新版本，请勿手动关闭本窗口。',
+          duration: 8000
+        });
+        if (out.dryRun) st.installing = false;
+        renderPanelIfActive('about');
+      }).catch(function (err) {
+        st.installing = false;
+        st.error = FS.errText(err, '启动静默安装失败');
+        FS.toast({ tone: 'error', title: '一键更新失败', text: st.error });
+        renderPanelIfActive('about');
+      });
+    };
+    if (st.downloadedPath) { runSilent(st.downloadedPath); return; }
+    var dl = r.download;
+    if (!dl || !dl.url) {
+      FS.toast({ tone: 'warn', title: '没有可下载的安装包', text: '请点「打开发布页」手动下载。' });
+      return;
+    }
+    downloadUpdatePackage(runSilent);
+  }
+  /** 跳过此版本：写进 update-state.json，之后的自动检查不再提示它（手动检查仍会显示） */
+  function skipUpdateVersion() {
+    var st = state.update;
+    var r = effectiveUpdate();
+    var version = FS.ui.strOr((r && (r.latest || r.tag)) || '', '');
+    if (!hasApi('skipUpdate')) { previewApiToast('当前环境不支持跳过版本'); return; }
+    window.fsapi.skipUpdate({ version: version }).then(function (res) {
+      var out = res || {};
+      if (out.ok === false) {
+        FS.toast({ tone: 'error', title: '跳过版本失败', text: FS.ui.strOr(out.error, '请稍后重试') });
+        return;
+      }
+      st.skipped = FS.ui.strOr(out.skippedVersion, version);
+      st.latest = null;
+      st.result = null;
+      st.error = '';
+      FS.toast({ tone: 'info', title: '已跳过 v' + st.skipped, text: '之后的自动检查不再提示该版本；想更新时点「检查更新」即可。' });
+      renderPanelIfActive('about');
+    }).catch(function (err) {
+      FS.toast({ tone: 'error', title: '跳过版本失败', text: FS.errText(err, '请稍后重试') });
+    });
+  }
+  /** 自动检查开关 */
+  function setAutoUpdate(enabled) {
+    var st = state.update;
+    var next = !!enabled;
+    var prev = st.auto;
+    st.auto = next;
+    renderPanelIfActive('about');
+    if (!hasApi('setAutoUpdate')) return;
+    window.fsapi.setAutoUpdate({ enabled: next }).then(function (res) {
+      var out = res || {};
+      if (out.ok === false) throw new Error(FS.ui.strOr(out.error, '保存失败'));
+      st.auto = out.autoCheckEnabled !== false;
+      FS.toast({ tone: 'info', title: st.auto ? '已开启自动检查更新' : '已关闭自动检查更新', duration: 2400 });
+      renderPanelIfActive('about');
+    }).catch(function (err) {
+      st.auto = prev;
+      FS.toast({ tone: 'error', title: '保存自动检查设置失败', text: FS.errText(err, '请稍后重试') });
       renderPanelIfActive('about');
     });
   }
@@ -2037,7 +2201,8 @@
     });
   }
   function openReleasePage() {
-    var url = String((state.update.result && state.update.result.releaseUrl) || '').trim();
+    var r = effectiveUpdate();
+    var url = String((r && r.releaseUrl) || '').trim();
     if (!url) { FS.toast({ tone: 'warn', title: '发布页地址为空', text: '请到 GitHub 仓库手动查看版本。' }); return; }
     if (!hasApi('openExternal')) { previewApiToast('当前环境不支持打开链接'); return; }
     Promise.resolve().then(function () {
@@ -2229,11 +2394,12 @@
       case 'copy-diag': copyDiag(); break;
       case 'check-update': checkForUpdate(); break;
       case 'download-update': downloadUpdatePackage(); break;
+      case 'install-update': installUpdate(); break;
+      case 'skip-update': skipUpdateVersion(); break;
       case 'run-installer': runInstaller(); break;
       case 'open-release': openReleasePage(); break;
       case 'open-support': openSupportPage(); break;
       case 'open-repository': openRepositoryPage(); break;
-      case 'dismiss-update': state.update.dismissed = true; renderPanelIfActive('about'); break;
       case 'choose-data-dir': chooseDataDir(); break;
       case 'reset-data-dir': resetDataDir(); break;
       default: break;
@@ -2246,6 +2412,10 @@
   function onViewChange(e) {
     var t = e.target;
     if (!t || !t.hasAttribute) return;
+    if (t.hasAttribute('data-auto-update')) {
+      setAutoUpdate(!!t.checked);
+      return;
+    }
     if (t.hasAttribute('data-notify-enabled')) {
       saveNotifySettings({ enabled: !!t.checked }, t.checked ? '通知推送已启用' : '通知推送已关闭');
       return;
@@ -2335,6 +2505,18 @@
     providerSetupAt = 0;
     return fresh;
   }
+
+  /* 启动后自动检查发现更新：主进程推一次事件，这里只记状态并刷新卡片，不弹窗打扰。
+     订阅随页面模块常驻（设置页是单例视图，切页不会销毁模块），故不做取消订阅。 */
+  function initUpdateEvents() {
+    if (!hasApi('onUpdateAvailable')) return;
+    try {
+      window.fsapi.onUpdateAvailable(onUpdateAvailableEvent);
+    } catch (e) {
+      /* 订阅失败不影响页面其它功能 */
+    }
+  }
+  initUpdateEvents();
 
   /* ------------------------------------------------------------ 页面注册 */
   FS.views.settings = {

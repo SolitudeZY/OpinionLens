@@ -870,6 +870,11 @@ svg { display: block; }
 .report-keyword-chip:hover { border-color: var(--ink-4); }
 .report-keyword-chip.is-on { border-color: var(--accent-line); background: var(--accent-soft); color: var(--accent-strong); font-weight: 600; }
 
+/* ---- 软件更新：自动检查开关行 / 一键更新状态 ---- */
+.update-auto-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 12px; }
+.update-auto-row .switch { flex: none; }
+.update-auto-row .field-hint { margin-left: auto; }
+
 /* ---- 自定义关键词：输入行 + 可删除 chip（虚线边框，与「已采集词」实线 chip 区分） ---- */
 .custom-keyword-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
 .custom-keyword-row .input { flex: 1 1 80px; min-width: 0; }

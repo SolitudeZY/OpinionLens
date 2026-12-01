@@ -52,11 +52,23 @@ const fsapi = Object.freeze({
   /** @param {{url:string, name:string}} payload @returns {Promise<{ok:boolean, path?:string, size?:number, error?:string}>} */
   downloadUpdate: (payload) => ipcRenderer.invoke('app:downloadUpdate', payload),
 
-  /** @param {string} filePath 只允许运行下载到临时目录的安装包 @returns {Promise<{ok:boolean, error?:string}>} */
-  runUpdateInstaller: (filePath) => ipcRenderer.invoke('app:runUpdateInstaller', filePath),
+  /** @param {string} filePath 只允许运行下载到临时目录的安装包 @param {{silent?:boolean}} [options] silent=true 走静默安装并退出应用 @returns {Promise<{ok:boolean, silent?:boolean, dryRun?:boolean, error?:string}>} */
+  runUpdateInstaller: (filePath, options) => ipcRenderer.invoke('app:runUpdateInstaller', filePath, options || {}),
 
   /** @param {(progress:{received:number,total:number,percent:number|null})=>void} handler @returns {() => void} 取消订阅 */
   onUpdateProgress: (handler) => subscribe('app:updateProgress', handler),
+
+  /** 启动后自动检查发现可操作更新时推送（不弹窗打扰，只更新设置页卡片） @param {(payload:{tag:string,latest:string,current:string,hasUpdate:boolean,notes:string,releaseUrl:string,download:object|null,source:string})=>void} handler @returns {() => void} 取消订阅 */
+  onUpdateAvailable: (handler) => subscribe('app:updateAvailable', handler),
+
+  /** 自动检查状态（含跳过版本与最近一次自动检查结果） @returns {Promise<{autoCheckEnabled:boolean, lastCheckAt:number, skippedVersion:string, lastSeenVersion:string, latest:object|null, updateStatePath:string, dryRun:boolean}>} */
+  getUpdateState: () => ipcRenderer.invoke('app:getUpdateState'),
+
+  /** 跳过某个版本（之后的自动检查不再提示它） @param {{version:string}} payload @returns {Promise<{ok:boolean, skippedVersion?:string, error?:string}>} */
+  skipUpdate: (payload) => ipcRenderer.invoke('app:skipUpdate', payload || {}),
+
+  /** 开关「启动时自动检查更新」 @param {{enabled:boolean}} payload @returns {Promise<{ok:boolean, autoCheckEnabled:boolean}>} */
+  setAutoUpdate: (payload) => ipcRenderer.invoke('app:setAutoUpdate', payload || {}),
 
   // ---- 数据目录（默认 %APPDATA%\OpinionLens，可迁到其他盘） -----------------
   /** @returns {Promise<{ok:boolean, canceled?:boolean, path?:string}>} */

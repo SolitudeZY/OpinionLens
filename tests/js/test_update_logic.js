@@ -11,7 +11,10 @@ const assert = require('node:assert');
 const path = require('node:path');
 
 const mod = require(path.join(__dirname, '..', '..', 'app', 'desktop', 'update.js'));
-const { compareVersions, isNewer, pickInstallerAsset, normalizeVersion } = mod;
+const {
+  compareVersions, isNewer, pickInstallerAsset, normalizeVersion,
+  versionKey, shouldAutoCheck, isActionable, AUTO_CHECK_INTERVAL_MS,
+} = mod;
 
 let passed = 0;
 const failures = [];
@@ -77,8 +80,77 @@ check('pickInstallerAsset：只有一个 exe 时也能选中；无 exe 返回 nu
   assert.strictEqual(pickInstallerAsset(null), null);
 });
 
-console.log('----- 结果：PASS ' + passed + ' / FAIL ' + failures.length + ' -----');
-if (failures.length > 0) {
+/* ---------------------------------------------------------------------------
+ * 自动检查 / 跳过版本（task-19 新增）
+ * ------------------------------------------------------------------------- */
+const DAY = 24 * 60 * 60 * 1000;
+
+check('versionKey：v/V 前缀、build 元数据、大小写归一', () => {
+  assert.strictEqual(versionKey('v0.7.1'), '0.7.1');
+  assert.strictEqual(versionKey('V0.7.1+build.9'), '0.7.1');
+  assert.strictEqual(versionKey('  0.7  '), '0.7.0');
+  assert.strictEqual(versionKey('1.0.0-beta.1'), '1.0.0-beta.1');
+  assert.strictEqual(versionKey(''), '');
+  assert.strictEqual(versionKey(null), '');
+  assert.strictEqual(versionKey('latest'), '');
+});
+
+check('shouldAutoCheck：从未检查过 → 要查', () => {
+  assert.strictEqual(shouldAutoCheck({ lastCheckAt: 0, now: 1_700_000_000_000 }), true);
+  assert.strictEqual(shouldAutoCheck({}), true);
+  assert.strictEqual(shouldAutoCheck({ lastCheckAt: null }), true);
+  assert.strictEqual(shouldAutoCheck(), true);
+});
+
+check('shouldAutoCheck：间隔未到 → 不查；满 24h → 查', () => {
+  const now = 1_700_000_000_000;
+  assert.strictEqual(shouldAutoCheck({ lastCheckAt: now - 1000, now }), false);
+  assert.strictEqual(shouldAutoCheck({ lastCheckAt: now - DAY + 1000, now }), false);
+  assert.strictEqual(shouldAutoCheck({ lastCheckAt: now - DAY, now }), true);
+  assert.strictEqual(shouldAutoCheck({ lastCheckAt: now - 3 * DAY, now }), true);
+});
+
+check('shouldAutoCheck：跨天要检查（不依赖日历日期）', () => {
+  const yesterday = new Date('2026-11-30T23:30:00+08:00').getTime();
+  const today = new Date('2026-12-01T00:10:00+08:00').getTime();
+  assert.strictEqual(shouldAutoCheck({ lastCheckAt: yesterday, now: today }), false, '跨天但未满 24h 不查');
+  const todayLater = today + DAY;
+  assert.strictEqual(shouldAutoCheck({ lastCheckAt: yesterday, now: todayLater }), true);
+});
+
+check('shouldAutoCheck：可关闭；自定义间隔生效', () => {
+  const now = 1_700_000_000_000;
+  assert.strictEqual(shouldAutoCheck({ enabled: false, lastCheckAt: 0, now }), false);
+  assert.strictEqual(shouldAutoCheck({ enabled: false, lastCheckAt: now - 10 * DAY, now }), false);
+  assert.strictEqual(shouldAutoCheck({ lastCheckAt: now - 60_000, now, intervalMs: 30_000 }), true);
+  assert.strictEqual(shouldAutoCheck({ lastCheckAt: now - 10_000, now, intervalMs: 30_000 }), false);
+  assert.strictEqual(AUTO_CHECK_INTERVAL_MS, DAY, '默认间隔应为 24h');
+});
+
+check('shouldAutoCheck：时钟回拨不卡死（now < lastCheckAt 也要查一次）', () => {
+  const now = 1_700_000_000_000;
+  assert.strictEqual(shouldAutoCheck({ lastCheckAt: now + 5 * DAY, now }), true);
+});
+
+check('isActionable：skipped 命中不算可操作', () => {
+  assert.strictEqual(isActionable('v0.7.1', ''), true, '没跳过 → 可操作');
+  assert.strictEqual(isActionable('v0.7.1', '0.7.1'), false);
+  assert.strictEqual(isActionable('0.7.1', 'v0.7.1'), false);
+  assert.strictEqual(isActionable('V0.7.1+build', 'v0.7.1'), false, '前缀/大小写/build 归一后相同');
+  assert.strictEqual(isActionable('v0.7.1', '0.7.0'), true, '跳过的是旧版本 → 新版本仍可操作');
+  assert.strictEqual(isActionable('', '0.7.1'), false, '无最新版本号 → 不可操作');
+  assert.strictEqual(isActionable(null, null), false);
+});
+
+check('isNewer + isActionable：latest 与 current 相同不提示', () => {
+  const current = '0.7.0';
+  assert.strictEqual(isNewer(current, 'v0.7.0'), false);
+  assert.strictEqual(isNewer(current, 'v0.7.0') && isActionable('v0.7.0', ''), false);
+  assert.strictEqual(isNewer(current, 'v0.7.1') && isActionable('v0.7.1', ''), true);
+  assert.strictEqual(isNewer(current, 'v0.7.1') && isActionable('v0.7.1', '0.7.1'), false);
+});
+
+console.log('----- 结果：PASS ' + passed + ' / FAIL ' + failures.length + ' -----');if (failures.length > 0) {
   failures.forEach((f) => console.log('  - FAIL: ' + f.name + ' -> ' + f.message));
   process.exit(1);
 }
