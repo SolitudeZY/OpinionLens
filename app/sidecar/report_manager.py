@@ -51,6 +51,7 @@ from llm_client import (
     LocalLLMClient,
     SCHEMA_VERSION,
     mask_base_url,
+    normalize_report_title,
 )
 from local_report import LOCAL_NARRATIVE_GENERATED_BY, render_local_report
 
@@ -83,12 +84,43 @@ _KEYWORD_SPLIT_RE = re.compile(r"[,，、;；\s|]+")
 def _default_title(task: Dict[str, Any]) -> str:
     """历史报告标题兜底：从关键词推导，避免 UI 显示 “—”。
 
-    只用于**新建**报告与「历史任务缺标题」的展示兜底；已入库的报告标题原样保留，不改写。
+    标题优先级（全链路，见 `_resolve_report_title` / `_apply_ai_title`）：
+      用户显式指定标题（task.title_requested）
+        > AI 生成的标题（narrative.title，校验通过时）
+          > 关键词拼接：「<关键词>舆情监测报告」
+            > 「舆情监测报告」
+    本函数只负责第三/第四层；已入库的报告标题原样保留，不改写。
     """
     keywords = [str(item).strip() for item in (task.get("keywords") or []) if str(item).strip()]
     if keywords:
         return f"{keywords[0]}舆情监测报告"
     return "舆情监测报告"
+
+
+def _resolve_report_title(task: Dict[str, Any], package_title: str = "") -> str:
+    """按优先级裁决「数据包阶段」的标题：用户显式标题 > 关键词拼接 > 通用兜底。
+
+    AI 标题要等 narrative 回来才知道，由 `_apply_ai_title` 在渲染前覆盖。
+    """
+    requested = str(task.get("title_requested") or "").strip()
+    if requested:
+        return requested
+    return str(package_title or "").strip() or _default_title(task)
+
+
+def _apply_report_title(package: Dict[str, Any], title: str) -> None:
+    """把最终标题同步进数据包的 report / stats.report（HTML 封面、页眉、<title> 都读这里）。"""
+    text = str(title or "").strip()
+    if not text:
+        return
+    report = package.get("report")
+    if isinstance(report, dict):
+        report["title"] = text
+    stats = package.get("stats")
+    if isinstance(stats, dict):
+        stats_report = stats.get("report")
+        if isinstance(stats_report, dict):
+            stats_report["title"] = text
 
 
 def _error_text(error: Any) -> str:
@@ -579,6 +611,8 @@ class ReportManager:
         keywords = self._parse_keywords(body.get("keywords"))
         platforms = self._parse_platforms(body.get("platforms"))
         keyword_mode = self._parse_keyword_mode(body.get("keyword_mode"))
+        # 用户显式标题（可选）：设置后优先级最高，AI 与关键词拼接都不会覆盖它。
+        title_requested = " ".join(str(body.get("title") or "").split())[:120]
         report_id = REPORT_ID_PREFIX + uuid.uuid4().hex[:12]
         created = now_iso()
         task: Dict[str, Any] = {
@@ -602,6 +636,7 @@ class ReportManager:
             "stats_fingerprint": "",
             "counts": {},
             "title": "",
+            "title_requested": title_requested,
             "source": "",
         }
         with self._lock:
@@ -740,7 +775,10 @@ class ReportManager:
         if self._is_report_cancelled(report_id):
             return
         package_report = as_dict(package.get("report"))
-        title = str(package_report.get("title") or "").strip() or _default_title(task)
+        # 标题第一层裁决：用户显式标题 > 数据包里的「关键词拼接」> 关键词兜底。
+        # AI 标题要等 narrative 回来（见下面 narrative 分支），届时若无显式标题则覆盖。
+        title = _resolve_report_title(task, str(package_report.get("title") or ""))
+        _apply_report_title(package, title)
         self._save_package_assets(report_id, package)
         self._update(
             report_id,
@@ -824,6 +862,11 @@ class ReportManager:
             generated_by = str(meta.get("generated_by") or "local-llm")
             if self._is_report_cancelled(report_id):
                 return
+            # 标题第二层：AI 标题（narrative.title）在校验通过、且用户没显式指定标题时覆盖。
+            # 必须在 render 之前定稿——封面/<title>/页眉都读 title，渲染后再改就对不上了。
+            ai_title = self._apply_ai_title(report_id, task, package, narrative)
+            if ai_title:
+                title = ai_title
             version = self._render_local_fallback(
                 report_id,
                 package,
@@ -858,6 +901,30 @@ class ReportManager:
             if self._is_report_cancelled(report_id):
                 return
             self._render_local_fallback(report_id, package, reason=reason, version=1)
+
+    def _apply_ai_title(
+        self,
+        report_id: str,
+        task: Dict[str, Any],
+        package: Dict[str, Any],
+        narrative: Dict[str, Any],
+    ) -> str:
+        """narrative.title 合法且用户没显式指定标题时，覆盖 package/task 的标题并落盘数据包。
+
+        返回最终采用的 AI 标题（未采用返回空串）。**必须在 render 之前调用**：
+        封面 kicker / <title> / 页眉都从 title 渲染，渲染后再改就只改到 DB 不改 HTML。
+        """
+        if str(task.get("title_requested") or "").strip():
+            return ""  # 用户显式标题优先，AI 不许覆盖
+        keywords = [str(item).strip() for item in (task.get("keywords") or []) if str(item).strip()]
+        ai_title = normalize_report_title((narrative or {}).get("title"), keywords=keywords)
+        if not ai_title:
+            return ""
+        _apply_report_title(package, ai_title)
+        self._save_package_assets(report_id, package)
+        self._update(report_id, title=ai_title)
+        log.info("报告 %s 采用 AI 生成标题：%s", report_id, ai_title)
+        return ai_title
 
     def _run_revise(self, report_id: str, instruction: str, base_version: int) -> None:
         task = self._require_task(report_id)
@@ -896,6 +963,8 @@ class ReportManager:
                 raise LLMError("模型返回的 narrative 为空", code="LLM_BAD_NARRATIVE")
             if self._is_report_cancelled(report_id):
                 return
+            # 修订只改文字：沿用报告已有标题（不因 narrative.title 变化而改名），
+            # 否则用户改一句话就会看到封面标题被换掉。
             self._render_local_fallback(
                 report_id,
                 package,

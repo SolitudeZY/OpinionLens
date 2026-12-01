@@ -50,7 +50,7 @@ from excel_loader import (
 # ---------------------------------------------------------------------------
 # 口径常量（全部在 docs 中解释）
 # ---------------------------------------------------------------------------
-BRAND_TERMS = ["示例科技", "示例品牌", "示例网络科技", "示例", "示例近似科技"]  # 末项为媒体常见同音错字别名
+BRAND_TERMS = ["示例科技", "示例品牌", "示例网络科技", "示例", "示例近似科技"]  # 无品牌名时的示例兜底（见 build_brand_terms）
 # 品牌关键人物（用于判断“内容是否与品牌有关联”，而不是只按关键词是否出现）
 KEY_PEOPLE_TERMS = ["示例人物"]
 # 品牌词出现在正文前 N 个字符内，才认为这条内容“与品牌强相关”
@@ -101,6 +101,60 @@ STOPWORDS = set(
 )
 # 品牌主体词在“关联热词”中剔除（单独统计）
 BRAND_STOPWORDS = {"示例", "科技", "示例科技", "有限公司", "公司", "股份", "集团"}
+
+#: 品牌名常见后缀（生成品牌词变体时剥掉）
+_BRAND_SUFFIX_RE = re.compile(r"(股份有限公司|有限责任公司|有限公司|集团|公司)$")
+#: 品牌名里的行业泛后缀（「德科网络科技」→「德科」）
+_BRAND_INDUSTRY_SUFFIXES = ("网络科技", "信息科技", "信息技术", "科技有限公司", "科技", "网络")
+#: 与品牌无关的组织/通用后缀（任何时候都从热词里剔除）
+GENERIC_ORG_STOPWORDS = {"有限公司", "公司", "股份有限公司", "集团", "股份"}
+
+
+def build_brand_terms(brand: str) -> List[str]:
+    """由报告品牌名生成「品牌词表」（不再写死「示例科技」）。
+
+    规则：
+      1. 原名；
+      2. 去掉公司后缀（有限公司/集团/…）的核心名；
+      3. 核心名再去掉行业泛后缀（网络科技/信息科技/科技/网络）的短名（长度 ≥2 才保留）；
+      4. **只有**品牌名本身是「示例…」（示例/演示数据）或为空时，才追加 ``BRAND_TERMS``
+         里的示例词。真实品牌（如「德科外企」）绝不带「示例」类词，避免示例词污染命中。
+    """
+    name = str(brand or "").strip()
+    terms: List[str] = []
+
+    def _add(value: str) -> None:
+        text = str(value or "").strip()
+        if text and text not in terms:
+            terms.append(text)
+
+    if name:
+        _add(name)
+        core = _BRAND_SUFFIX_RE.sub("", name).strip()
+        _add(core)
+        for suffix in _BRAND_INDUSTRY_SUFFIXES:
+            if core.endswith(suffix) and len(core) - len(suffix) >= 2:
+                _add(core[: -len(suffix)])
+                break
+        if name.startswith("示例") or core.startswith("示例"):
+            for term in BRAND_TERMS:
+                _add(term)
+    else:
+        for term in BRAND_TERMS:
+            _add(term)
+    return terms or list(BRAND_TERMS)
+
+
+def brand_stopwords(terms: Sequence[str]) -> set:
+    """品牌词 + 通用组织后缀：从「关联热词」里剔除，避免热词表全是品牌名本身。"""
+    stop = set(GENERIC_ORG_STOPWORDS)
+    for term in terms or ():
+        if term:
+            stop.add(str(term))
+    # 示例数据沿用旧口径（「示例」「科技」也不进热词）；真实品牌只剔除品牌词本身
+    if any(str(term).startswith("示例") for term in (terms or ())):
+        stop.update({"示例", "科技"})
+    return stop
 
 KEYWORDS_TOP_N = 20
 RELATED_KEYWORDS_TOP_N = 15
@@ -158,12 +212,14 @@ def engagement_of(interactions: Dict[str, int]) -> float:
     return float(sum(v * ENGAGEMENT_WEIGHTS.get(k, 0.0) for k, v in (interactions or {}).items()))
 
 
-def match_brand_terms(text: str) -> List[str]:
-    hits = [term for term in BRAND_TERMS if term and term in (text or "")]
+def match_brand_terms(text: str, terms: Optional[Sequence[str]] = None) -> List[str]:
+    """文本里命中的品牌词；``terms`` 缺省时退回示例词表（``build_brand_terms`` 生成）。"""
+    active = list(terms) if terms is not None else list(BRAND_TERMS)
+    hits = [term for term in active if term and term in (text or "")]
     return hits
 
 
-def brand_context_of(item: Dict[str, Any]) -> Dict[str, Any]:
+def brand_context_of(item: Dict[str, Any], terms: Optional[Sequence[str]] = None) -> Dict[str, Any]:
     """
     判断内容与品牌的“关联强度”：
       - title_hit:      标题直接出现品牌词 / 关键人物；
@@ -176,7 +232,8 @@ def brand_context_of(item: Dict[str, Any]) -> Dict[str, Any]:
     title = item.get("title") or ""
     text = item.get("text") or ""
     full = f"{title}\n{text}"
-    all_terms = BRAND_TERMS + KEY_PEOPLE_TERMS
+    active = list(terms) if terms is not None else list(BRAND_TERMS)
+    all_terms = active + KEY_PEOPLE_TERMS
     title_hit = any(term and term in title for term in all_terms)
     key_people_hits = [term for term in KEY_PEOPLE_TERMS if term and term in full]
     positions = [full.find(term) for term in all_terms if term and term in full]
@@ -190,16 +247,27 @@ def brand_context_of(item: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def detect_entity_risk(text: str) -> Optional[str]:
-    """识别同名/近似主体风险（例如“天津示例网络科技”与“某某科技”并非同一法人）。"""
+def detect_entity_risk(text: str, terms: Optional[Sequence[str]] = None) -> Optional[str]:
+    """识别同名/近似主体风险（例如「天津示例网络科技」与「示例科技」并非同一法人）。
+
+    用品牌词里**最短的那个**当“核心短名”（示例科技 → 示例；德科外企 → 德科外企），
+    命中「<短名>网络」或「天津 + 短名」时提示人工甄别同名主体。
+    """
     text = text or ""
-    if "示例网络" in text or ("天津" in text and "示例" in text):
-        return "疑似同名主体（非某某科技），需人工甄别"
+    active = [str(term) for term in (list(terms) if terms is not None else list(BRAND_TERMS)) if term]
+    if not active:
+        return None
+    short = min(active, key=len)
+    if f"{short}网络" in text or ("天津" in text and short in text):
+        return f"疑似同名主体（非{short}），需人工甄别"
     return None
 
 
-def _extract_keywords(contents: List[Dict[str, Any]], collected_at: datetime) -> Dict[str, Any]:
-    """jieba 分词 + 停用词过滤 + 文档频率统计。"""
+def _extract_keywords(contents: List[Dict[str, Any]], collected_at: datetime,
+                      terms: Optional[Sequence[str]] = None) -> Dict[str, Any]:
+    """jieba 分词 + 停用词过滤 + 文档频率统计（品牌词由 ``terms`` 传入，不再写死）。"""
+    active_terms = [str(term) for term in (terms if terms is not None else BRAND_TERMS) if term]
+    brand_stop = brand_stopwords(active_terms)
     try:
         import jieba
     except ImportError:  # 无 jieba 时退化为 2~4 字 n-gram 统计，保证流水线可运行
@@ -257,12 +325,12 @@ def _extract_keywords(contents: List[Dict[str, Any]], collected_at: datetime) ->
 
     all_terms = [t for t in term_docs if term_docs[t] >= 2]
     top = pack(all_terms)[:KEYWORDS_TOP_N]
-    related_pool = [t for t in all_terms if t not in BRAND_STOPWORDS and t not in BRAND_TERMS]
+    related_pool = [t for t in all_terms if t not in brand_stop and t not in active_terms]
     related = pack(related_pool)[:RELATED_KEYWORDS_TOP_N]
     return {
         "method": "jieba 中文分词 + 停用词过滤 + 文档频率排序（确定性）" if jieba else "n-gram 统计（未安装 jieba 时降级）",
         "documents": total_docs,
-        "brand_terms": [t for t in BRAND_TERMS],
+        "brand_terms": [t for t in active_terms],
         "top": top,
         "related": related,
     }
@@ -317,7 +385,8 @@ def _neutral_fallback_contents(
 
 def _event_payload(item: Dict[str, Any], rank: int, comments_by_content: Dict[str, List[Dict[str, Any]]],
                    collected_at: datetime, *, prefix: str = "", fallback: bool = False,
-                   fallback_reason: str = "") -> Dict[str, Any]:
+                   fallback_reason: str = "",
+                   brand_terms: Optional[Sequence[str]] = None) -> Dict[str, Any]:
     """把一条内容转成报告用的“事件”结构（含链接、互动、热度、处理状态占位）。
 
     ``prefix``：event_id 前缀（NEG / POS）。默认按情感推导；中性兜底样本必须显式传入，
@@ -342,9 +411,9 @@ def _event_payload(item: Dict[str, Any], rank: int, comments_by_content: Dict[st
     else:
         handling_status, handling_code = "待评估", "pending"
         handling_basis = "无近 14 天新增负面评论，热度可控"
-    entity_risk = detect_entity_risk(item.get("text", "") or item.get("title", ""))
-    brand_ctx = brand_context_of(item)
-    brand_hits = match_brand_terms((item.get("text", "") or "") + (item.get("title", "") or ""))
+    entity_risk = detect_entity_risk(item.get("text", "") or item.get("title", ""), brand_terms)
+    brand_ctx = brand_context_of(item, brand_terms)
+    brand_hits = match_brand_terms((item.get("text", "") or "") + (item.get("title", "") or ""), brand_terms)
     summary = item.get("summary", "")
     if fallback:
         handling_status, handling_code = FALLBACK_STATUS, "archived"
@@ -396,8 +465,8 @@ def compute_stats(
     dataset: NormalizedDataset,
     *,
     report_date: str,
-    brand: str = "示例科技",
-    title: str = "示例科技舆情监测报告",
+    brand: str = "",
+    title: str = "",
     mode: str = "snapshot",
     period_start: Optional[str] = None,
     period_end: Optional[str] = None,
@@ -406,7 +475,12 @@ def compute_stats(
     version: int = 1,
     extra_meta: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """计算 stats JSON。mode='snapshot' 全量快照；mode='period' 按发布时间过滤。"""
+    """计算 stats JSON。mode='snapshot' 全量快照；mode='period' 按发布时间过滤。
+
+    ``brand`` / ``title`` 默认为空（不再写死「示例科技」）：
+      * brand 为空 → 取数据里第一条内容的 ``_source_keyword``（即采集/报告关键词）；
+      * title 为空 → `<brand>舆情监测报告`（brand 也为空时用「舆情监测报告」）。
+    """
     if mode not in ("snapshot", "period"):
         raise ValueError("mode 仅支持 snapshot / period")
     if trend_days < 1 or trend_days > 90:
@@ -414,6 +488,19 @@ def compute_stats(
 
     contents = list(dataset.contents)
     comments = list(dataset.comments)
+
+    # ---- 品牌/标题兜底（关键词优先，绝不落回硬编码的「示例科技」）----
+    resolved_brand = str(brand or "").strip()
+    if not resolved_brand:
+        for item in contents:
+            candidate = str(item.get("_source_keyword") or "").strip()
+            if candidate:
+                resolved_brand = candidate
+                break
+    resolved_title = str(title or "").strip() or (
+        f"{resolved_brand}舆情监测报告" if resolved_brand else "舆情监测报告"
+    )
+    brand_terms = build_brand_terms(resolved_brand)
 
     parse_dt = _parse_dt
     all_times = [parse_dt(x["published_at"]) for x in contents + comments if x.get("published_at")]
@@ -623,7 +710,7 @@ def compute_stats(
         key=lambda x: (-x["heat_score"], -x["engagement"], x["platform"]),
     )[:EVENTS_TOP_N]
     positive_pool = [x for x in contents if x["sentiment"] == "positive"]
-    positive_relevant = [x for x in positive_pool if brand_context_of(x)["context"]]
+    positive_relevant = [x for x in positive_pool if brand_context_of(x, brand_terms)["context"]]
     positive_ranked = sorted(
         positive_relevant, key=lambda x: (-x["heat_score"], -x["engagement"], x["platform"])
     )
@@ -658,7 +745,7 @@ def compute_stats(
         _event_payload(
             item, idx + 1, comments_by_content, collected_at,
             prefix="NEG", fallback=bool(negative_fallback_reason),
-            fallback_reason=negative_fallback_reason,
+            fallback_reason=negative_fallback_reason, brand_terms=brand_terms,
         )
         for idx, item in enumerate(negative_items)
     ]
@@ -666,7 +753,7 @@ def compute_stats(
         _event_payload(
             item, idx + 1, comments_by_content, collected_at,
             prefix="POS", fallback=bool(positive_fallback_reason),
-            fallback_reason=positive_fallback_reason,
+            fallback_reason=positive_fallback_reason, brand_terms=brand_terms,
         )
         for idx, item in enumerate(positive_items)
     ]
@@ -689,7 +776,7 @@ def compute_stats(
     }
 
     # ---- 6) 热词 ----
-    keywords = _extract_keywords(contents, collected_at)
+    keywords = _extract_keywords(contents, collected_at, brand_terms)
 
     # ---- 7) 评论量统计 ----
     comment_by_platform = collections.Counter(x["platform"] for x in comments)
@@ -716,9 +803,9 @@ def compute_stats(
 
     # ---- 8) 数据质量 / 相关性 ----
     text_of = lambda x: (x.get("text", "") or "") + (x.get("title", "") or "")
-    brand_matched = [x for x in contents if match_brand_terms(text_of(x))]
-    unmatched = [x for x in contents if not match_brand_terms(text_of(x))]
-    prominent = [x for x in contents if brand_context_of(x)["context"]]
+    brand_matched = [x for x in contents if match_brand_terms(text_of(x), brand_terms)]
+    unmatched = [x for x in contents if not match_brand_terms(text_of(x), brand_terms)]
+    prominent = [x for x in contents if brand_context_of(x, brand_terms)["context"]]
     in_window_keys = set()
     for item in contents + comments:
         if trend_start_dt <= parse_dt(item["published_at"]) < trend_end_dt + timedelta(days=1):
@@ -809,8 +896,8 @@ def compute_stats(
     }
 
     report_meta = {
-        "title": title,
-        "brand": brand,
+        "title": resolved_title,
+        "brand": resolved_brand,
         "report_date": report_date,
         "version": version,
         "scope_mode": mode,
@@ -828,7 +915,7 @@ def compute_stats(
             "end": collected_at.strftime("%Y-%m-%d %H:%M:%S"),
         },
         "trend_window": trend["window"],
-        "copyright_owner": brand,
+        "copyright_owner": resolved_brand,
         "data_source": "多平台采集与情感分析",
         "template_version": "public-sentiment-weekly@v1",
     }
@@ -903,8 +990,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--excel", required=True, help="MediaCrawler 舆情 Excel 路径")
     parser.add_argument("--out", default="", help="stats JSON 输出路径（默认打印到 stdout）")
     parser.add_argument("--report-date", default=datetime.now().strftime("%Y-%m-%d"), help="报告日期 YYYY-MM-DD")
-    parser.add_argument("--brand", default="示例科技", help="品牌名")
-    parser.add_argument("--title", default="示例科技舆情监测报告", help="报告标题")
+    parser.add_argument("--brand", default="", help="品牌名；留空时取数据里的采集关键词（不再默认「示例科技」）")
+    parser.add_argument("--title", default="", help="报告标题；留空时用「<品牌>舆情监测报告」")
     parser.add_argument("--mode", default="snapshot", choices=["snapshot", "period"], help="统计口径")
     parser.add_argument("--period-start", default=None, help="period 模式开始日期 YYYY-MM-DD")
     parser.add_argument("--period-end", default=None, help="period 模式结束日期 YYYY-MM-DD")

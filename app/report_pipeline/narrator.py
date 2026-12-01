@@ -62,6 +62,23 @@ def _platform_events(events: List[Dict[str, Any]]) -> str:
     return _join(seen)
 
 
+def _report_title(stats: Dict[str, Any]) -> str:
+    """叙述层透传的报告标题（``stats.report.title``）；不合法/缺失时返回空串。
+
+    与 ``app/sidecar/llm_client.normalize_report_title`` 同一口径：6–40 字、单行、去引号。
+    本模块不依赖 sidecar，因此这里独立实现（口径改了要两边一起改）。
+    """
+    title = str((stats.get("report") or {}).get("title") or "").strip()
+    title = title.strip(" \t\r\n\"'“”‘’「」『』《》【】()（）")
+    if not title or any(ch in title for ch in "\r\n\t"):
+        return ""
+    if len(title) < 6 or len(title) > 40:
+        return ""
+    if "周报" in title:
+        return ""
+    return title
+
+
 # ---------------------------------------------------------------------------
 # 各章节叙述生成
 # ---------------------------------------------------------------------------
@@ -406,10 +423,17 @@ def _build_risk(stats: Dict[str, Any]) -> Dict[str, str]:
 # 对外接口
 # ---------------------------------------------------------------------------
 def build_local_narrative(stats: Dict[str, Any]) -> Dict[str, Any]:
-    """用确定性规则生成叙事 JSON（无网络、可复现，等价于 mock 模型输出）。"""
+    """用确定性规则生成叙事 JSON（无网络、可复现，等价于 mock 模型输出）。
+
+    ``title``（可选）透传 `stats.report.title`（即「<关键词>舆情监测报告」），
+    让本地规则产物与 AI 产物的结构一致；拿不到合法标题时不输出该字段。
+    """
     overview = _build_overview(stats)
-    narrative = {
-        "schema_version": NARRATIVE_SCHEMA_VERSION,
+    title = _report_title(stats)
+    narrative: Dict[str, Any] = {"schema_version": NARRATIVE_SCHEMA_VERSION}
+    if title:
+        narrative["title"] = title
+    narrative.update({
         "generated_by": "local-rules",
         "model": "deterministic-local",
         "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -428,7 +452,7 @@ def build_local_narrative(stats: Dict[str, Any]) -> Dict[str, Any]:
             "本报告所有统计数字由 report_pipeline 代码计算，叙述由叙述层（本地规则/POC mock）基于 stats 生成，"
             "模型不参与任何统计计算；「处理进度」在 POC 中为数据规则占位，生产环境应接入工单系统后替换。"
         ),
-    }
+    })
     return narrative
 
 

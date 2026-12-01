@@ -477,6 +477,7 @@ def _empty_stats(*, report_date: str, brand: str, title: str,
             "data_span": {"start": f"{window_start} 00:00:00", "end": f"{window_end} 23:59:59"},
             "trend_window": {"start": window_start, "end": window_end, "days": window_days},
             "data_source": "MediaCrawler SQLite + exe 代码统计",
+            "copyright_owner": brand,
             "template_version": "public-sentiment-weekly@v1",
         },
         "totals": {"items": 0, "content": 0, "comments": 0, "platforms": 0,
@@ -721,8 +722,8 @@ def build_report_package(
     data_dir: str = "",
     app_db_path: str = "",
     batch_size: int = 50,
-    brand: str = "示例科技",
-    title: str = "示例科技舆情监测报告",
+    brand: str = "",
+    title: str = "",
     sentiment_model: str = "",
     max_contents: int = 500,
     max_samples: int = 20,
@@ -743,6 +744,10 @@ def build_report_package(
       data_dir           exe 数据目录（用于定位 app.db；默认由 db_path 推导 <data-dir>）；
       app_db_path        显式 app.db 路径（优先级最高，测试可用临时库）；
       batch_size         情感分析每批文本数（≤200）；
+      brand              报告品牌名；**留空时取第一个关键词**（不再默认「示例科技」）；
+      title              报告标题；**留空时用「<brand>舆情监测报告」**（brand 也为空则「舆情监测报告」）。
+                         标题优先级（用户显式标题 > AI 标题 > 关键词拼接）由 `report_manager` 决定，
+                         本函数只负责「关键词拼接」这一层；
       include_contents   是否在包中附带 contents 摘要（≤max_contents）；
       keyword_mode       关键词匹配口径：``auto``（默认，strict 0 条时自动放宽到片段匹配）/
                          ``strict``（整串 + 语序容忍）/ ``loose``（相邻双字片段匹配）；
@@ -763,6 +768,13 @@ def build_report_package(
         raise ValueError(f"不支持的平台：{unknown}（支持 {DEFAULT_PLATFORMS} 或中文名）")
     keyword_list = _unique(str(keyword).strip() for keyword in (keywords or []) if str(keyword).strip())
     report_date = (report_date or window_end).strip() or window_end
+    # 品牌/标题兜底：不再写死「示例科技」。品牌默认取第一个关键词，标题默认「<品牌>舆情监测报告」。
+    # 标题优先级（用户显式标题 > AI 标题 > 关键词拼接 > 「舆情监测报告」）由 report_manager 统一裁决；
+    # 这里产出的是第三层（关键词拼接），专门给「没有 AI / 模型没给标题」的场景兜底。
+    resolved_brand = str(brand or "").strip() or (keyword_list[0] if keyword_list else "")
+    resolved_title = str(title or "").strip() or (
+        f"{resolved_brand}舆情监测报告" if resolved_brand else "舆情监测报告"
+    )
 
     resolved_app_db = _resolve_app_db_path(db_path, data_dir=data_dir, app_db_path=app_db_path)
 
@@ -811,8 +823,8 @@ def build_report_package(
         stats = compute_stats(
             dataset,
             report_date=report_date,
-            brand=brand,
-            title=title,
+            brand=resolved_brand,
+            title=resolved_title,
             mode="snapshot",
             trend_end=window_end_dt.strftime("%Y-%m-%d"),
             trend_days=window_days,
@@ -837,7 +849,7 @@ def build_report_package(
                 "days": window_days,
             }
     except ValueError:
-        stats = _empty_stats(report_date=report_date, brand=brand, title=title,
+        stats = _empty_stats(report_date=report_date, brand=resolved_brand, title=resolved_title,
                              window_start=window_start, window_end=window_end, warnings=warnings)
     # 数据窗口可以很长（report_manager 不设天数上限），但**趋势图按天聚合最多 90 天**：
     # 更早的数据只计入总计/排名/情感统计，不画进折线。这里把口径写进 stats.trend.note，
@@ -918,8 +930,8 @@ def build_report_package(
             "db_schema": DB_SCHEMA,
         },
         "report": {
-            "brand": brand,
-            "title": title,
+            "brand": resolved_brand,
+            "title": resolved_title,
             "window": {
                 "mode": "publish_time",
                 "start": window_start,
@@ -988,8 +1000,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--app-db-path", default="", help="情感缓存 app.db（默认由 db_path 推导）")
     parser.add_argument("--data-dir", default="")
     parser.add_argument("--report-date", default="")
-    parser.add_argument("--brand", default="示例科技")
-    parser.add_argument("--title", default="示例科技舆情监测报告")
+    parser.add_argument("--brand", default="", help="品牌名；留空时取第一个关键词（不再默认「示例科技」）")
+    parser.add_argument("--title", default="", help="报告标题；留空时用「<品牌>舆情监测报告」")
     parser.add_argument("--sentiment-model", default="stub")
     parser.add_argument("--stub-analyzer", action="store_true", help="使用离线启发式 analyzer（演示）")
     parser.add_argument("--no-analyzer", action="store_true", help="不传 analyzer，情感按 neutral 兜底")

@@ -7,6 +7,12 @@
   "required": ["schema_version", "overview", "trend", "sentiment", "platform", "negative", "positive", "suggestions", "suggestions_note", "risk", "disclaimer"],
   "properties": {
     "schema_version": {"type": "string", "pattern": "^[0-9]+\\.[0-9]+$"},
+    "title": {
+      "type": "string",
+      "minLength": 6,
+      "maxLength": 40,
+      "description": "报告标题（可选，AI/本地规则生成）：6–40 字、单行、不含「周报」、不要裸抄关键词，形如「劳务派遣与外包用工舆情监测报告」。客户端校验不通过时丢弃，回落到「<关键词>舆情监测报告」。"
+    },
     "generated_by": {"type": "string", "description": "local-rules / mock / feishang / openai-compatible"},
     "model": {"type": "string"},
     "generated_at": {"type": "string"},

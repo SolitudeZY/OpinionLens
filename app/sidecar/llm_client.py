@@ -388,6 +388,7 @@ NARRATIVE_SYSTEM_PROMPT = """你是「舆见 OpinionLens」舆情监测报告的
 2. 结构必须为：
 {
   "schema_version": "1.0",
+  "title": "报告标题（可选，见第 10 条）",
   "overview": {"headline": "一句话标题", "one_line_summary": "总览段落", "scope_note": "数据口径说明"},
   "trend": {"insight": "声量趋势解读"},
   "sentiment": {"insight": "情感分布解读"},
@@ -407,7 +408,10 @@ NARRATIVE_SYSTEM_PROMPT = """你是「舆见 OpinionLens」舆情监测报告的
 7. risk.level 必须等于 stats.risk.level 原值（stats 缺失时用「低」）；不要自行升级/降级风险。
 8. 修订模式（消息中含 previous_narrative 与 instruction）：以 previous_narrative 为唯一基准，
    只修改 instruction 要求的局部文字；结构、事件 id、数字一律保持不变，输出仍是完整 JSON 对象。
-9. JSON 字符串内部避免裸换行；不要输出注释、尾逗号；使用 UTF-8 中文。"""
+9. JSON 字符串内部避免裸换行；不要输出注释、尾逗号；使用 UTF-8 中文。
+10. `title`：根据关键词与本期内容概括的**报告标题**，6–30 字，不含日期、不含「周报」，形如
+    「劳务派遣与外包用工舆情监测报告」；不要直接抄关键词当标题，要能看出议题（行业/事件/关注点）。
+    没有把握时可以不输出该字段（客户端会自动回落到「<关键词>舆情监测报告」）。"""
 
 SENTIMENT_SYSTEM_PROMPT = """你是舆情情感分析器。对用户提供的每条文本判断情感倾向（positive / neutral / negative）。
 只输出一个 JSON 对象（不要 Markdown 围栏、不要解释）：
@@ -460,6 +464,44 @@ def _get_path(document: Dict[str, Any], path: Tuple[str, ...]) -> Any:
             return None
         node = node[key]
     return node
+
+
+#: AI 报告标题的长度范围（去掉首尾空白/引号之后）
+REPORT_TITLE_MIN = 6
+REPORT_TITLE_MAX = 40
+#: 标题里禁止出现的词（标题是「报告标题」，不是「周报」）
+_TITLE_FORBIDDEN_WORDS = ("周报",)
+#: 标题首尾可能被模型加上的引号/书名号/空白
+_TITLE_TRIM_CHARS = " \t\r\n\"'“”‘’「」『』《》【】()（）"
+
+
+def normalize_report_title(raw: Any, *, keywords: Sequence[str] = ()) -> str:
+    """把 AI 给的 ``title`` 归一成可用标题；不合法返回空串（调用方回落到关键词拼接）。
+
+    规则（与 narrative.schema.json、报告中心一致）：
+      * 去首尾空白与引号/书名号；
+      * 有换行/制表符直接判为不合法（标题必须是单行）；
+      * 长度 6–40（中文按字符计）；
+      * 不含「周报」等被用户点名要改掉的词；
+      * 不能是**裸关键词**（「德科外企」这种直接抄关键词的，见提示词第 10 条）；
+        但「<关键词>舆情监测报告」这类带议题后缀的是合法标题（也是回落值）。
+    """
+    if not isinstance(raw, str):
+        return ""
+    text = raw.strip().strip(_TITLE_TRIM_CHARS).strip()
+    if not text:
+        return ""
+    if any(ch in text for ch in ("\r", "\n", "\t")):
+        return ""
+    if len(text) < REPORT_TITLE_MIN or len(text) > REPORT_TITLE_MAX:
+        return ""
+    if any(word in text for word in _TITLE_FORBIDDEN_WORDS):
+        return ""
+    for keyword in keywords or ():
+        token = str(keyword or "").strip()
+        if token and text == token:
+            return ""
+    return text
 
 
 def _normalize_narrative(
@@ -517,6 +559,15 @@ def _normalize_narrative(
         doc["suggestions_note"] = "以上建议由模型基于统计结果生成，请结合业务实际调整执行优先级。"
     if not isinstance(doc.get("disclaimer"), str) or not doc["disclaimer"].strip():
         doc["disclaimer"] = "本报告统计数字由程序计算，模型仅负责文字叙述。"
+    # 报告标题（可选）：合法就透传，不合法直接丢掉（由 report_manager 回落到关键词拼接）。
+    # 关键词取自 previous_narrative 无从得知，这里只用「通用词剥离后等于关键词」无法判断，
+    # 因此把 keywords 校验留给 report_manager（它能拿到 task.keywords）。
+    raw_title = doc.get("title")
+    title = normalize_report_title(raw_title)
+    if title:
+        doc["title"] = title
+    else:
+        doc.pop("title", None)
     doc["schema_version"] = NARRATIVE_SCHEMA_VERSION
     doc["generated_by"] = _LOCAL_AI_GENERATED_BY
     doc["model"] = str(provider.get("model") or "")

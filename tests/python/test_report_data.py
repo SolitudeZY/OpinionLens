@@ -1013,6 +1013,148 @@ def test_window_and_naming(media_db: str) -> None:
 
 
 # ---------------------------------------------------------------------------
+# 2f) 报告标题：关键词兜底 → AI 标题 → 用户显式标题
+# ---------------------------------------------------------------------------
+def _make_report_manager(data_dir: str) -> Any:
+    """构造一个只用于「标题裁决」单测的 ReportManager（不跑流水线，只用手法级方法）。"""
+    from pathlib import Path as _Path
+
+    from engine_runner import SidecarConfig
+    from report_manager import ReportManager
+
+    root = _Path(__file__).resolve().parents[2]
+    cfg = SidecarConfig(
+        data_dir=_Path(data_dir),
+        mc_root=root / "MediaCrawler",
+        python=_Path(sys.executable),
+        engine_entry=root / "app" / "engine" / "entry.py",
+    )
+    return ReportManager(cfg)
+
+
+def _seed_task(manager: Any, report_id: str, keywords: List[str], *, title: str = "",
+               title_requested: str = "") -> None:
+    """直接塞一条任务记录（跳过 create_report 的队列/流水线）。"""
+    manager._tasks[report_id] = {
+        "report_id": report_id,
+        "status": "running",
+        "keywords": keywords,
+        "title": title,
+        "title_requested": title_requested,
+        "versions": [],
+        "current_version": 0,
+    }
+
+
+def test_report_title(media_db: str) -> None:
+    """标题优先级：用户显式 > AI 生成 > 关键词拼接 > 「舆情监测报告」。"""
+    import re
+
+    from compute_stats import build_brand_terms
+    from llm_client import normalize_report_title
+    from local_report import render_local_report
+    from report_manager import _apply_report_title, _resolve_report_title
+
+    section("2f) 报告标题：关键词兜底 / AI 标题 / 用户显式标题")
+    keywords = ["德科外企"]
+    ai_title = "劳务派遣与外包用工舆情监测报告"
+
+    def _build(tmp: str) -> Dict[str, Any]:
+        return build_report_package(
+            media_db, WINDOW_START, WINDOW_END, keywords, DEFAULT_PLATFORMS, None,
+            app_db_path=os.path.join(tmp, "app.db"), report_date=WINDOW_END,
+        )
+
+    with tempfile.TemporaryDirectory(prefix="rd_title_") as tmp_dir:
+        package = _build(tmp_dir)
+        # 1) 默认标题：关键词拼接，且不再出现「示例科技」
+        check("默认标题 = 德科外企舆情监测报告（不含示例科技）",
+              package["report"]["title"] == "德科外企舆情监测报告",
+              package["report"]["title"])
+        check("数据包标题不含「示例科技」",
+              "示例科技" not in json.dumps(package["report"], ensure_ascii=False)
+              and "示例科技" not in str(package["stats"]["report"].get("title") or ""),
+              str(package["stats"]["report"].get("title")))
+        # 5) brand 默认 = 第一个关键词
+        check("brand 默认 = 第一个关键词（report + stats 两处）",
+              package["report"]["brand"] == "德科外企"
+              and package["stats"]["report"]["brand"] == "德科外企"
+              and package["stats"]["report"]["copyright_owner"] == "德科外企",
+              f"{package['report']['brand']} / {package['stats']['report']['brand']}")
+        check("compute_stats 品牌词表按 brand 生成（真实品牌不带示例词）",
+              build_brand_terms("德科外企") == ["德科外企"]
+              and "示例科技" not in build_brand_terms("德科外企"),
+              str(build_brand_terms("德科外企")))
+
+        manager = _make_report_manager(tmp_dir)
+        try:
+            report_id = "rp_title_case"
+            # 2) AI 标题合法 → 覆盖 package/task 标题（渲染前生效）
+            _seed_task(manager, report_id, keywords, title=package["report"]["title"])
+            applied = manager._apply_ai_title(
+                report_id, manager._require_task(report_id), package, {"title": ai_title}
+            )
+            check("narrative 带合法 title → 采用 AI 标题（覆盖默认）",
+                  applied == ai_title
+                  and package["report"]["title"] == ai_title
+                  and package["stats"]["report"]["title"] == ai_title,
+                  f"applied={applied} package={package['report']['title']}")
+            check("AI 标题写进任务记录（DB/列表展示一致）",
+                  manager._require_task(report_id)["title"] == ai_title,
+                  manager._require_task(report_id)["title"])
+
+            # 3) 非法 AI 标题 → 丢弃并回落关键词拼接
+            bad_cases = {
+                "过长": "德" * 41,
+                "含换行": "德科外企舆情监测报告\n第二行",
+                "空串": "   ",
+                "带周报": "德科外企舆情监测周报",
+                "裸关键词": "德科外企",
+            }
+            for label, bad in bad_cases.items():
+                check(f"非法 AI 标题丢弃（{label}）",
+                      normalize_report_title(bad, keywords=keywords) == "",
+                      repr(bad)[:40])
+            _seed_task(manager, "rp_title_bad", keywords, title="德科外企舆情监测报告")
+            bad_applied = manager._apply_ai_title(
+                "rp_title_bad", manager._require_task("rp_title_bad"), package, {"title": "德" * 41}
+            )
+            check("非法 AI 标题 → 不采用，标题保持关键词拼接",
+                  bad_applied == "" and package["report"]["title"] == ai_title,
+                  f"{bad_applied!r} / {package['report']['title']}")
+
+            # 4) 用户显式标题 > AI 标题
+            _seed_task(manager, "rp_title_user", keywords, title="用户标题",
+                       title_requested="用户标题")
+            user_task = manager._require_task("rp_title_user")
+            check("用户显式标题优先（_resolve_report_title 不被包内标题覆盖）",
+                  _resolve_report_title(user_task, "德科外企舆情监测报告") == "用户标题",
+                  _resolve_report_title(user_task, "德科外企舆情监测报告"))
+            check("用户显式标题存在时 AI 标题不覆盖",
+                  manager._apply_ai_title("rp_title_user", user_task, package, {"title": ai_title}) == "",
+                  package["report"]["title"])
+
+            # 6) 封面 HTML 的 <title> 与 <h1> 用最终标题
+            final_title = "劳务派遣与外包用工舆情监测报告"
+            _apply_report_title(package, final_title)
+            rendered = render_local_report(package, title=final_title, version=1)
+            html = str(rendered.get("html") or "")
+            title_match = re.search(r"<title>(.*?)</title>", html, re.S)
+            h1_match = re.search(r"<h1[^>]*>(.*?)</h1>", html, re.S)
+            check("封面 <title> 用最终标题",
+                  bool(title_match) and final_title in title_match.group(1),
+                  (title_match.group(1)[:60] if title_match else "<title> 未找到"))
+            check("封面 <h1> 用最终标题",
+                  bool(h1_match) and final_title in h1_match.group(1),
+                  (h1_match.group(1)[:60] if h1_match else "<h1> 未找到"))
+            check("渲染结果不再出现「示例科技」标题",
+                  "示例科技舆情监测" not in html,
+                  "html 含示例科技标题")
+        finally:
+            manager.shutdown()
+
+
+# ---------------------------------------------------------------------------
 # main
 # ---------------------------------------------------------------------------
 def main() -> int:
@@ -1033,6 +1175,7 @@ def main() -> int:
         test_keyword_word_order(media_db)
         test_keyword_relax(tmp_dir)
         test_window_and_naming(media_db)
+        test_report_title(media_db)
         test_no_data_message()
         test_package_and_sentiment(media_db, app_db)
         test_empty_and_edge(media_db)
