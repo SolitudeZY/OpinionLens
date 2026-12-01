@@ -47,8 +47,10 @@
     reportsLoading: false,
     reportsError: '',
     reportsLoaded: false,
-    form: { start: '', end: '', keywords: '', platforms: [] },
+    form: { start: '', end: '', keywords: '', keywordMode: 'auto', platforms: [] },
     formInitialized: false,
+    /** 自定义关键词输入框的草稿：表单重建时用来还原内容（用户连续输入不被清空） */
+    customKwDraft: '',
     keywordOptions: [],
     keywordsLoaded: false,
     keywordsLoading: false,
@@ -83,6 +85,7 @@
     state.form.start = range.start;
     state.form.end = range.end;
     state.form.keywords = '';
+    state.form.keywordMode = 'auto';
     state.form.platforms = FS.PLATFORMS.map(function (p) { return p.id; });
     state.formInitialized = true;
   }
@@ -93,6 +96,19 @@
       seen[s] = true;
       return true;
     });
+  }
+  var MAX_CUSTOM_KEYWORDS = 10;
+  var MAX_KEYWORD_LEN = 32;
+  /** 关键词匹配强度（随 POST /api/reports 的 keyword_mode 下发；auto = 后端严格匹配 0 条时自动放宽） */
+  var KEYWORD_MODES = [
+    { value: 'auto', label: '自动（推荐）', title: '严格匹配没有命中时自动放宽为片段匹配（默认）' },
+    { value: 'strict', label: '严格', title: '只匹配整词与语序变体，如「德科外企」「外企德科」' },
+    { value: 'loose', label: '宽松', title: '长关键词拆成片段，任一片段命中即可（召回更多，可能包含泛相关内容）' }
+  ];
+  /** 页面整体重建前对「自定义关键词输入框是否聚焦」的快照（见 renderPage / renderForm） */
+  var kwFocusRestore = false;
+  function isKwInputFocused() {
+    return !!(document.activeElement && document.activeElement.id === 'report-kw-input');
   }
   function isTerminalReport(report) {
     return !!report && (report.status === 'completed' || report.status === 'degraded' || report.status === 'failed' || report.status === 'cancelled');
@@ -385,6 +401,9 @@
 
   function renderPage() {
     if (!viewEl) return;
+    /* 整块替换外壳前先快照自定义关键词输入框的焦点：替换后 activeElement 回落 body，
+       且替换过程中浏览器会在旧输入框仍挂在文档上时先触发 blur——所以焦点状态只能在这里抓，不能靠 blur 事件 */
+    kwFocusRestore = isKwInputFocused();
     var tab = state.tab || 'generate';
     if (tab === 'history') {
       viewEl.innerHTML = reportTabsHtml() +
@@ -420,6 +439,10 @@
   function renderForm() {
     var box = viewEl && viewEl.querySelector('#report-form-body');
     if (!box) return;
+    /* 表单重建会移除旧输入框：先记住自定义关键词输入的焦点，重建后再恢复
+       （页面级 render 会先整块替换外壳，此时 activeElement 已不是输入框，故以 focus/blur 记的标记为准） */
+    var kwFocused = kwFocusRestore || isKwInputFocused();
+    kwFocusRestore = false;
     /* 表单重建会移除旧输入框，先收起日期浮层，避免浮层悬挂在 body 上 */
     if (FS.DatePicker) FS.DatePicker.closeAll();
     ensureForm();
@@ -438,7 +461,24 @@
         '<div class="field">' +
           '<div class="field-label" id="report-kw-label"><span>关键词</span><span class="optional" id="report-kw-count"></span></div>' +
           '<div class="report-keyword-picker" id="report-keyword-picker" role="group" aria-labelledby="report-kw-label"></div>' +
-          '<div class="field-hint">从已采集关键词中选择；多选按「或」匹配（任一命中即可），不选 = 全部关键词。</div>' +
+          '<div class="custom-keyword-row">' +
+            '<input class="input" id="report-kw-input" type="text" autocomplete="off" spellcheck="false"' +
+              ' value="' + FS.escape(state.customKwDraft || '') + '"' +
+              ' placeholder="输入关键词后回车添加，如 德科 / 外企德科" aria-label="自定义关键词">' +
+            '<button type="button" class="btn btn-sm btn-ghost" data-act="add-keyword">' + FS.icon('plus') + '添加</button>' +
+            '<label class="custom-keyword-mode" for="report-kw-mode">' +
+              '<span class="custom-keyword-mode-label">匹配强度</span>' +
+              '<select class="select custom-kw-mode-select" id="report-kw-mode"' +
+                ' title="' + FS.escape((KEYWORD_MODES.filter(function (m) { return m.value === (state.form.keywordMode || 'auto'); })[0] || KEYWORD_MODES[0]).title) + '">' +
+                KEYWORD_MODES.map(function (m) {
+                  return '<option value="' + m.value + '" title="' + FS.escape(m.title) + '"' +
+                    (m.value === (state.form.keywordMode || 'auto') ? ' selected' : '') + '>' + FS.escape(m.label) + '</option>';
+                }).join('') +
+              '</select>' +
+            '</label>' +
+          '</div>' +
+          '<div class="custom-keyword-chips" id="report-custom-kw-chips"></div>' +
+          '<div class="field-hint" id="report-kw-hint">从已采集关键词中选择；多选按「或」匹配（任一命中即可），不选 = 全部关键词。</div>' +
         '</div>' +
         '<div class="field">' +
           '<div class="field-label" id="report-pf-label"><span>平台</span><span class="optional" id="report-pf-count"></span></div>' +
@@ -455,8 +495,31 @@
       '</div>';
     renderPlatformChecks();
     renderKeywordChecks();
+    bindKeywordInput();
+    bindKeywordMode();
+    if (kwFocused) {
+      var kwInput = viewEl && viewEl.querySelector('#report-kw-input');
+      if (kwInput) {
+        try { kwInput.focus({ preventScroll: true }); } catch (e) { /* noop */ }
+        try { kwInput.setSelectionRange(kwInput.value.length, kwInput.value.length); } catch (e) { /* noop */ }
+      }
+    }
     mountDatePickers();
     updateFormState();
+  }
+
+  /** 自定义关键词输入：回车添加（避开中文输入法的组词回车）+ 记住草稿 */
+  function bindKeywordInput() {
+    var input = viewEl && viewEl.querySelector('#report-kw-input');
+    if (!input || input.__kwBound) return;
+    input.__kwBound = true;
+    input.addEventListener('input', function () { state.customKwDraft = input.value; });
+    input.addEventListener('keydown', function (e) {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key !== 'Enter') return;
+      e.preventDefault();
+      addCustomKeyword(input.value);
+    });
   }
 
   /** 接入 Ant Design 风格日期选择器（纯原生实现，静态预览同样可用） */
@@ -468,11 +531,28 @@
     if (endEl) FS.DatePicker.mount(endEl);
   }
 
+  /** 匹配强度下拉：只改 state + 刷新提示，不重建表单（不打断输入） */
+  function bindKeywordMode() {
+    var sel = viewEl && viewEl.querySelector('#report-kw-mode');
+    if (!sel || sel.__kwModeBound) return;
+    sel.__kwModeBound = true;
+    sel.value = state.form.keywordMode || 'auto';
+    sel.addEventListener('change', function () {
+      var v = sel.value;
+      state.form.keywordMode = (v === 'strict' || v === 'loose') ? v : 'auto';
+      var meta = KEYWORD_MODES.filter(function (m) { return m.value === state.form.keywordMode; })[0] || KEYWORD_MODES[0];
+      sel.title = meta.title;
+      renderKeywordChecks();
+      updateFormState();
+    });
+  }
+
   function renderKeywordChecks() {
     var box = viewEl && viewEl.querySelector('#report-keyword-picker');
     if (!box) return;
     var selected = parseKeywords(state.form.keywords);
     var options = state.keywordOptions || [];
+    var custom = customKeywordsOf(selected);
     var parts = [];
     parts.push('<button type="button" class="report-keyword-chip' + (!selected.length ? ' is-on' : '') + '" data-report-kw="__all__">全部关键词</button>');
     if (options.length) {
@@ -486,14 +566,82 @@
     if (count) {
       if (state.keywordsLoading) count.textContent = '加载中…';
       else if (state.keywordsError) count.textContent = '关键词读取失败';
-      else count.textContent = selected.length ? ('已选 ' + selected.length + ' 项') : '全部';
+      else if (!selected.length) count.textContent = '全部';
+      else count.textContent = '已选 ' + selected.length + ' 项' + (custom.length ? '（自定义 ' + custom.length + '）' : '');
     }
-    var hint = box.parentNode && box.parentNode.querySelector('.field-hint');
-    if (hint && !options.length) {
-      hint.textContent = state.keywordsLoading ? '正在读取已采集关键词…' : '暂无可选关键词，请先完成一次采集。';
-    } else if (hint) {
-      hint.textContent = '从已采集关键词中选择；不选 = 全部关键词。';
+    var hint = viewEl.querySelector('#report-kw-hint');
+    if (hint) {
+      if ((state.form.keywordMode || 'auto') === 'loose') {
+        hint.textContent = '按关键词片段匹配，召回更多但可能包含泛相关内容。';
+      } else if (!options.length) {
+        hint.textContent = state.keywordsLoading
+          ? '正在读取已采集关键词…'
+          : '暂无可选关键词，可在下方手动输入（如 德科 / 外企德科），报告按输入词匹配。';
+      } else {
+        hint.textContent = '点选已采集词 = 精确该词；自定义关键词为额外追加；两者同时存在时按「或」匹配（任一命中即可），都不选 = 全部关键词。';
+      }
     }
+    renderCustomKeywords();
+  }
+
+  /** 自定义词 = 已选里不在「已采集关键词」中的那些：额外追加，单独可删 */
+  function customKeywordsOf(selected) {
+    var options = state.keywordOptions || [];
+    return (selected || []).filter(function (k) { return options.indexOf(k) < 0; });
+  }
+  function renderCustomKeywords() {
+    var box = viewEl && viewEl.querySelector('#report-custom-kw-chips');
+    if (!box) return;
+    var list = customKeywordsOf(parseKeywords(state.form.keywords));
+    if (!list.length) {
+      box.innerHTML = '';
+      box.hidden = true;
+      return;
+    }
+    box.hidden = false;
+    box.innerHTML = list.map(function (kw) {
+      return '<span class="custom-kw-chip">' +
+        '<span class="custom-kw-text">' + FS.escape(kw) + '</span>' +
+        '<button type="button" class="custom-kw-del" data-del-kw="' + FS.escape(kw) + '"' +
+          ' title="删除「' + FS.escape(kw) + '」" aria-label="删除关键词 ' + FS.escape(kw) + '">' + FS.icon('x') + '</button>' +
+      '</span>';
+    }).join('');
+  }
+  /** 添加一个自定义关键词：trim → 查重 → 长度/数量上限 → 并入 state.form.keywords */
+  function addCustomKeyword(raw) {
+    var word = String(raw === undefined || raw === null ? '' : raw).trim();
+    if (!word) return;
+    if (word.length > MAX_KEYWORD_LEN) {
+      FS.toast({ tone: 'warn', title: '关键词太长', text: '单个关键词最多 ' + MAX_KEYWORD_LEN + ' 个字，请拆短后再添加。' });
+      return;
+    }
+    var selected = parseKeywords(state.form.keywords);
+    if (selected.indexOf(word) >= 0) {
+      FS.toast({ tone: 'info', title: '「' + word + '」已在关键词中', duration: 2200 });
+      return;
+    }
+    if (customKeywordsOf(selected).length >= MAX_CUSTOM_KEYWORDS) {
+      FS.toast({ tone: 'warn', title: '自定义关键词最多 ' + MAX_CUSTOM_KEYWORDS + ' 个', text: '先删除一个已添加的词再试。' });
+      return;
+    }
+    selected.push(word);
+    state.form.keywords = selected.join(', ');
+    state.customKwDraft = '';
+    renderKeywordChecks();
+    updateFormState();
+    var input = viewEl && viewEl.querySelector('#report-kw-input');
+    if (input) {
+      input.value = '';
+      try { input.focus({ preventScroll: true }); } catch (e) { /* noop */ }
+    }
+  }
+  function removeCustomKeyword(word) {
+    var key = String(word === undefined || word === null ? '' : word);
+    if (!key) return;
+    var next = parseKeywords(state.form.keywords).filter(function (k) { return k !== key; });
+    state.form.keywords = next.join(', ');
+    renderKeywordChecks();
+    updateFormState();
   }
 
   function loadReportKeywords() {
@@ -1037,6 +1185,7 @@
     var payload = { window_start: state.form.start, window_end: state.form.end };
     if (kws.length) payload.keywords = kws;
     if (platforms.length) payload.platforms = platforms;
+    payload.keyword_mode = state.form.keywordMode || 'auto';
     return payload;
   }
   function payloadFromReport(report) {
@@ -1064,6 +1213,8 @@
     state.form.end = payload.window_end || state.form.end;
     if (Array.isArray(payload.keywords)) state.form.keywords = payload.keywords.join(', ');
     if (Array.isArray(payload.platforms)) state.form.platforms = payload.platforms.slice();
+    /* 历史任务复用只回填关键词/平台/窗口，匹配强度回到默认「自动」，避免沿用别人的宽松放大召回 */
+    state.form.keywordMode = 'auto';
     renderForm();
     renderPlatformChecks();
     updateFormState();
@@ -1270,8 +1421,10 @@
 
   /* ------------------------------------------------------------ 事件 */
   function onPageClick(e) {
-    var target = e.target.closest('[data-act], [data-report-id], [data-pf], [data-report-kw], [data-report-tab]');
+    var target = e.target.closest('[data-act], [data-report-id], [data-pf], [data-report-kw], [data-report-tab], [data-del-kw]');
     if (!target) return;
+    var delKw = target.getAttribute('data-del-kw');
+    if (delKw !== null) { removeCustomKeyword(delKw); return; }
     var reportTab = target.getAttribute('data-report-tab');
     if (reportTab) {
       if (reportTab !== state.tab) {
@@ -1331,6 +1484,9 @@
       case 'refresh-reports': loadReports(false); break;
       case 'report-select-all': state.form.platforms = FS.PLATFORMS.map(function (p) { return p.id; }); renderPlatformChecks(); updateFormState(); break;
       case 'report-clear-all': state.form.platforms = []; renderPlatformChecks(); updateFormState(); break;
+      case 'add-keyword':
+        addCustomKeyword((viewEl && viewEl.querySelector('#report-kw-input') || {}).value || '');
+        break;
       case 'open-report':
         if (canOpenReport(state.report)) FS.openFile(state.report.file_path);
         else FS.toast({ tone: 'warn', title: '暂无可打开的报告文件', text: '本地服务未返回 file_path。' });
@@ -1400,6 +1556,8 @@
     render: function (el) {
       viewEl = el;
       ensureForm();
+      /* 每次进入报告页把匹配强度复位为「自动」：默认口径不变，想放宽要显式再选一次 */
+      state.form.keywordMode = 'auto';
       stopPoll();
       stopTicker();
       bindEvents(el);
@@ -1416,6 +1574,9 @@
       }
     },
     refresh: function () {
+      /* 与重新进入页面一致：刷新把匹配强度复位为「自动」，避免沿用上次的宽松口径 */
+      state.form.keywordMode = 'auto';
+      if (FS.currentView === FS.views.reports) renderForm();
       loadConnection(false);
       loadReports(true);
       if (state.selectedId) loadReport(state.selectedId);
