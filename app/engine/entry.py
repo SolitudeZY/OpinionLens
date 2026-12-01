@@ -307,10 +307,25 @@ async def _crawl_async(mc, args, data_dir: Path, emitter: patches.EventEmitter) 
         patches.patch_kuaishou_search()
     progress = patches.install_progress_handler(mc, emitter)
 
-    # main.main() 会在 start 前自动建表；engine 直接调 crawler.start()，需要自己建表
+    # main.main() 会在 start 前自动建表；engine 直接调 crawler.start()，需要自己建表。
+    # 平台并行时 N 个子进程会同时建表，必须串行化，否则报「table xxx already exists」（见 db_init 模块注释）。
     import database.db as mc_db
 
-    await mc_db.init_db("sqlite")
+    from db_init import init_db_once
+
+    init_result = await init_db_once(
+        mc_db,
+        "sqlite",
+        db_path=info.get("db_path"),
+        on_wait=lambda waited: emitter.progress(
+            "boot", 0, 0, f"数据库初始化：等待其他平台进程完成建表（{waited:.1f}s）"
+        ),
+    )
+    if init_result.get("retries"):
+        print(
+            f"[engine] 建表遇到并发竞态，已重试 {init_result['retries']} 次后成功",
+            flush=True,
+        )
 
     crawler = mc["main"].CrawlerFactory.create_crawler(args.platform)
     emitter.progress("boot", 0, 0, f"开始采集：{args.platform}，关键词 {','.join(keywords)}")

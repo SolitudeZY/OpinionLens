@@ -2,6 +2,24 @@
 
 本项目自开源基线 0.1.0 起按版本记录变更。
 
+## 0.7.1（待发布）
+
+**修复：平台并行时「table xxx already exists」导致整轮采集失败**
+- 现象：0.7.0 开启平台并行后，首轮采集有多平台同时失败，日志形如
+  `===== [抖音] 结束：failed OperationalError: (sqlite3.OperationalError) table bilibili_video already exists`——
+  报错的表名和平台对不上。
+- 原因：每个 engine 子进程启动时都会调用上游 `database.db.init_db()`，而它内部是一次
+  `Base.metadata.create_all`（先反射再建表，且一次建**所有平台**的表）。并行时多个进程同时反射到
+  「表不存在」，其中一个建表成功，其余撞上 `already exists`，事务中断导致后续表也可能没建出来。
+  串行采集时进程先后执行，从不触发。
+- 修复：新增 `app/engine/db_init.py`，以数据库文件为界加**跨进程文件锁**（`<db>.init.lock`，
+  进程崩溃由内核自动释放），建表串行化；即使锁降级也有**幂等重试**（重新反射、跳过已存在表、补齐剩余表）。
+  只有在 `crawl` 模式建表，`login`/`test` 模式不受影响。
+- 顺带：建表成功后一次性把 sqlite 调到 `journal_mode=WAL` + `synchronous=NORMAL`，
+  多进程并发写时显著减少 `database is locked`。
+- 新增单测 `tests/python/test_db_init.py`（14 项，仅标准库）：锁互斥、4 协程串行建表、
+  4 进程并发建表、`already exists` 重试、错误分类。引擎自测 217 项、全链路自测 207 项仍全绿。
+
 ## 0.7.0 · 2026-11-15（平台并行采集 · 采集高级参数 · 冷启动提速）
 
 **采集更快**
