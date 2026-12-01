@@ -138,14 +138,51 @@ def _keyword_selected(row: Dict[str, Any], requested_tokens: Sequence[str]) -> b
     return False
 
 
+def _source_keyword_matched(row: Dict[str, Any], requested_tokens: Sequence[str]) -> bool:
+    """本行是否由**采集关键词**召回（source_keyword 与请求 token 互为子串）。
+
+    与 ``_keyword_selected`` 的区别：这里要求 source_keyword 非空且真的命中，
+    用来判断「这条内容本来就是按用户要的词采回来的」，从而不必再做正文子串过滤。
+    """
+    if not requested_tokens:
+        return False
+    row_tokens = {token.lower() for token in keyword_tokens(row.get("source_keyword"))}
+    if not row_tokens:
+        return False
+    requests = [token.lower() for token in requested_tokens if str(token).strip()]
+    return any(request in row_token or row_token in request for request in requests for row_token in row_tokens)
+
+
+def _text_hit(token: str, haystack: str) -> bool:
+    """文本是否命中关键词，容忍中文词序颠倒（``德科外企`` ↔ ``外企德科``）。
+
+    1. 先做常规子串匹配；
+    2. 2 字词不做乱序匹配（噪声太大）；
+    3. 3 字及以上：所有字符都出现 **且** 至少一个相邻双字片段出现 —— 既容忍语序/分隔差异，
+       又避免「同字散落」造成的误召回（例如「德」「科」分散在两句话里）。
+    """
+    value = str(token or "").lower()
+    if not value:
+        return False
+    haystay = str(haystack or "").lower()
+    if value in haystay:
+        return True
+    if len(value) < 3 or not all(ch in haystay for ch in value):
+        return False
+    return any(value[index : index + 2] in haystay for index in range(len(value) - 1))
+
+
 def _keyword_relevant(row: Dict[str, Any], spec: Dict[str, Any], requested_tokens: Sequence[str],
                       row_tokens: Sequence[str]) -> bool:
-    """文本相关度：请求关键词 token（无请求时用本行 source_keyword token）命中 title/desc/正文/nickname。"""
+    """文本相关度：请求关键词 token（无请求时用本行 source_keyword token）命中 title/desc/正文/nickname。
+
+    采用 ``_text_hit``，因此「关键词 德科外企」能命中正文写「外企德科」的内容。
+    """
     haystack = _haystack(row, spec)
     if not haystack:
         return False
     tokens = requested_tokens or row_tokens
-    return any(token.lower() in haystack for token in tokens)
+    return any(_text_hit(token, haystack) for token in tokens)
 
 
 def _dedupe_latest(rows: List[Dict[str, Any]], key_columns: Sequence[str]) -> Tuple[List[Dict[str, Any]], int]:
@@ -240,6 +277,9 @@ def load_report_dataset(
                 if not _keyword_selected(row, requested_tokens):
                     keyword_filtered += 1
                     continue
+                # 文本相关性用 _text_hit：容忍中文语序（关键词「德科外企」能命中正文写「外企德科」的内容）。
+                # 注意不要放宽成「source_keyword 命中即保留」——那样会把采集时按关键词搜到、
+                # 但正文完全无关的帖子也算进来（fixture 的 x4 就是这种情况，测试会守住）。
                 if not _keyword_relevant(row, spec, requested_tokens,
                                          keyword_tokens(row.get("source_keyword"))):
                     off_brand_filtered += 1

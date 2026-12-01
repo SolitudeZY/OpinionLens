@@ -625,6 +625,49 @@ def _window_label(window_start: str, window_end: str) -> str:
         return f"{window_start} ~ {window_end}"
 
 
+def no_data_message(window_filter: Optional[Dict[str, Any]] = None) -> str:
+    """「窗口内 0 条」时的可解释文案：把过滤计数摊开，让用户知道是时间还是关键词的问题。
+
+    背景：用户选了整整一年窗口仍然「没有匹配数据」，实际是窗口内 22 条内容全部被
+    「正文必须包含关键词整串」滤掉（正文写「外企德科」，关键词是「德科外企」）。
+    只报「没有匹配数据」会让人以为采集或数据库坏了。
+    """
+    info = window_filter if isinstance(window_filter, dict) else {}
+    try:
+        outside = int(info.get("outside_window") or 0)
+    except (TypeError, ValueError):
+        outside = 0
+    try:
+        irrelevant = int(info.get("off_brand_filtered") or 0)
+    except (TypeError, ValueError):
+        irrelevant = 0
+    try:
+        missing_time = int(info.get("invalid_or_missing_time") or info.get("missing_time") or 0)
+    except (TypeError, ValueError):
+        missing_time = 0
+
+    parts: List[str] = []
+    if outside:
+        parts.append(f"发布时间不在窗口内 {outside} 条")
+    if irrelevant:
+        parts.append(f"关键词不相关 {irrelevant} 条")
+    if missing_time:
+        parts.append(f"缺少发布时间 {missing_time} 条")
+    if not parts:
+        return "所选时间窗口和平台没有匹配数据，未生成报告。请调整时间范围、平台或关键词后重试。"
+
+    advice: List[str] = []
+    if irrelevant:
+        advice.append(
+            "同一实体常有不同语序（如「德科外企」与「外企德科」），关键词不相关占多数时可换更短的词重试"
+        )
+    if outside:
+        advice.append("发布时间不在窗口内占多数时，说明采到的是更早的内容，请放宽时间范围")
+    if missing_time:
+        advice.append("缺发布时间的条目无法判断是否在窗口内，可检查采集日志是否有解析告警")
+    return "所选时间窗口和平台没有匹配数据（" + " · ".join(parts) + "）。" + "；".join(advice) + "。"
+
+
 def _resolve_app_db_path(db_path: str, *, data_dir: str = "", app_db_path: str = "") -> str:
     """确定 app.db 路径：显式参数 > data_dir/app.db > <db_path 的上两级>/app.db。"""
     if app_db_path:

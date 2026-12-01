@@ -746,10 +746,22 @@ class ReportManager:
         except (TypeError, ValueError):
             total_items = 0
         if total_items <= 0:
-            message = (
-                "所选时间窗口和平台没有匹配数据，未生成报告。"
-                "请调整时间范围、平台或关键词后重试。"
-            )
+            # 把过滤计数摊到文案里：只报「没有匹配数据」会让人以为采集/数据库坏了，
+            # 实际常见原因是「窗口外」或「正文没出现关键词的完整写法」（如 德科外企 / 外企德科）。
+            window_filter: Dict[str, Any] = {}
+            try:
+                window_filter = (
+                    ((package.get("stats") or {}).get("data_quality") or {}).get("window_filter") or {}
+                )
+            except AttributeError:
+                window_filter = {}
+            message = "所选时间窗口和平台没有匹配数据，未生成报告。请调整时间范围、平台或关键词后重试。"
+            try:
+                from report_data import no_data_message as _no_data_message
+
+                message = _no_data_message(window_filter)
+            except Exception:  # noqa: BLE001 - 文案增强失败不影响主流程
+                log.debug("no_data_message 不可用，使用兜底文案", exc_info=True)
             self._update(
                 report_id,
                 status=STATUS_FAILED,

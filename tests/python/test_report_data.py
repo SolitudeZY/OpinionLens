@@ -370,6 +370,39 @@ def test_dataset_loading(media_db: str) -> None:
           and quality["window_filter"]["end"] == WINDOW_END)
 
 
+def test_keyword_word_order(media_db: str) -> None:
+    """语序容忍：关键词「德科外企」要能命中正文写「外企德科」的内容（真实案例）。
+
+    背景：用户用「德科外企」采集，正文几乎都写「外企德科」，旧的整串子串匹配把窗口内
+    22 条内容全滤掉，报告直接「没有匹配数据」。
+    """
+    section("2b) 关键词语序容忍（德科外企 ↔ 外企德科）")
+    from report_dataset import _text_hit
+
+    check("整串命中", _text_hit("德科外企", "今天聊聊德科外企怎么样"))
+    check("语序颠倒命中（外企德科）", _text_hit("德科外企", "华为od，外企德科，已续签"))
+    check("中间有分隔符也命中", _text_hit("德科外企", "外企·德科 面试分享"))
+    check("只出现一个双字片段、缺其它字 → 不命中（避免泛化）", not _text_hit("德科外企", "冷门但好进的外企"))
+    check("同字散落不成词 → 不命中", not _text_hit("德科外企", "德国 科技 外贸 企业"))
+    check("两字词不做乱序匹配", not _text_hit("德科", "科德学院"))
+    check("英文关键词仍按子串", _text_hit("deepseek", "使用 DeepSeek 生成报告"))
+
+
+def test_no_data_message() -> None:
+    """0 条时的文案要摊开过滤计数，否则用户会以为采集坏了。"""
+    section("2c) 无匹配数据时的可解释文案")
+    from report_data import no_data_message
+
+    text = no_data_message({"outside_window": 31, "off_brand_filtered": 22})
+    check("文案含窗口外计数", "发布时间不在窗口内 31 条" in text, text)
+    check("文案含关键词不相关计数", "关键词不相关 22 条" in text, text)
+    check("文案给出语序提示", "德科外企" in text and "外企德科" in text, text)
+    only_window = no_data_message({"outside_window": 5})
+    check("只窗口外时不给语序建议", "语序" not in only_window and "窗口内 5 条" in only_window, only_window)
+    fallback = no_data_message({})
+    check("无计数时退回通用文案", "没有匹配数据" in fallback and "条" not in fallback, fallback)
+
+
 def test_package_and_sentiment(media_db: str, app_db: str) -> None:
     section("3) build_report_package + 情感分析 + 缓存")
     analyzer = FakeAnalyzer()
@@ -763,6 +796,8 @@ def main() -> int:
         print(f"temp app db: {app_db}")
         test_time_helpers()
         test_dataset_loading(media_db)
+        test_keyword_word_order(media_db)
+        test_no_data_message()
         test_package_and_sentiment(media_db, app_db)
         test_empty_and_edge(media_db)
         test_poc_modules()
