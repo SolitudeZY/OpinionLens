@@ -155,16 +155,21 @@
   }
 
   /* ------------------------------------------------------------ 外壳 */
-  function navItemsHtml() {
-    return TABS.map(function (t) {
+  /** 顶部 tab 条（复用报告中心/采集任务那套 .section-tabs / .section-tab 视觉） */
+  function tabsHtml() {
+    var tabs = TABS.map(function (t) {
       var on = state.tab === t.id;
-      return '<button type="button" role="tab" aria-selected="' + (on ? 'true' : 'false') + '" tabindex="' + (on ? '0' : '-1') + '"' +
-        ' class="settings-nav-item' + (on ? ' is-active' : '') + '" data-settings-tab="' + t.id + '">' +
-        '<span class="settings-nav-ic">' + FS.icon(t.icon) + '</span>' +
-        '<span class="settings-nav-main"><b>' + esc(t.label) + '</b><small>' + esc(t.sub) + '</small></span>' +
-        (on ? '<span class="settings-nav-arrow">' + FS.icon('chevron-right') + '</span>' : '') +
+      return '<button type="button" role="tab" class="section-tab settings-tab' + (on ? ' is-on' : '') + '"' +
+        ' id="settings-tab-' + t.id + '"' +
+        ' aria-selected="' + (on ? 'true' : 'false') + '"' +
+        ' aria-controls="settings-main"' +
+        ' tabindex="' + (on ? '0' : '-1') + '"' +
+        ' title="' + esc(t.label + ' · ' + t.sub) + '"' +
+        ' data-settings-tab="' + t.id + '">' +
+        FS.icon(t.icon) + '<span>' + esc(t.label) + '</span>' +
       '</button>';
     }).join('');
+    return '<div class="section-tabs settings-tabs" role="tablist" aria-label="设置分类">' + tabs + '</div>';
   }
   function panelHtml(tab) {
     if (tab === 'model') return modelPanelHtml();
@@ -176,8 +181,8 @@
     if (!viewEl) return;
     var keep = captureKeepScroll(viewEl);
     viewEl.innerHTML =
-      '<div class="settings-layout">' +
-        '<nav class="settings-nav" role="tablist" aria-orientation="vertical" aria-label="设置分类">' + navItemsHtml() + '</nav>' +
+      '<div class="settings-page">' +
+        tabsHtml() +
         '<div class="settings-main" id="settings-main">' + panelHtml(state.tab) + '</div>' +
       '</div>';
     restoreKeepScroll(viewEl, keep);
@@ -2494,14 +2499,14 @@
     if (!target || !target.closest) return;
     var tabBtn = target.closest('[data-settings-tab]');
     if (!tabBtn) return;
-    var idx = -1;
-    var el = tabBtn.closest('.settings-nav');
+    /* 顶部 tab：左右方向键切换（上下键保留为别名，兼容旧习惯） */
+    var el = tabBtn.closest('.settings-tabs');
     if (!el) return;
     var items = Array.prototype.slice.call(el.querySelectorAll('[data-settings-tab]'));
-    idx = items.indexOf(tabBtn);
+    var idx = items.indexOf(tabBtn);
     var next = -1;
-    if (e.key === 'ArrowDown' || e.key === 'ArrowRight') next = (idx + 1) % items.length;
-    else if (e.key === 'ArrowUp' || e.key === 'ArrowLeft') next = (idx - 1 + items.length) % items.length;
+    if (e.key === 'ArrowRight' || e.key === 'ArrowDown') next = (idx + 1) % items.length;
+    else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') next = (idx - 1 + items.length) % items.length;
     else if (e.key === 'Home') next = 0;
     else if (e.key === 'End') next = items.length - 1;
     if (next < 0) return;

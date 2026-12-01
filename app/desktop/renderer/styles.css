@@ -1582,35 +1582,30 @@ svg { display: block; }
    不改动上方任何既有规则；自带 1100 / 960 响应式断点。
    ========================================================================== */
 
-/* ---------------------------------------------------------------- 设置页布局 */
-.settings-layout { display: grid; grid-template-columns: 236px minmax(0, 1fr); gap: 16px; align-items: start; }
-.settings-nav {
-  position: sticky; top: 0;
-  display: flex; flex-direction: column; gap: 3px;
-  padding: 7px;
-  background: var(--surface);
-  border: 1px solid var(--line);
-  border-radius: var(--r-lg);
-  box-shadow: var(--shadow-1);
+/* ---------------------------------------------------------------- 设置页布局（顶部 tab） */
+/* 2026-12-01：左侧竖排 nav 改为顶部水平 tab，与报告中心/采集任务一致；面板吃满整宽 */
+.settings-page { display: block; }
+.settings-tabs {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 3px;
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: thin;
 }
-.settings-nav-item {
-  display: flex; align-items: center; gap: 10px;
-  width: 100%; padding: 9px 10px;
-  border-radius: var(--r-md);
-  color: var(--ink-2); text-align: left;
-  transition: background .13s ease, color .13s ease;
+.settings-tabs .settings-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  height: 29px;
+  padding: 0 12px;
+  white-space: nowrap;
 }
-.settings-nav-item:hover { background: var(--surface-2); color: var(--ink-1); }
-.settings-nav-item.is-active { background: var(--accent-soft); color: var(--accent-strong); }
-.settings-nav-ic { width: 30px; height: 30px; flex: none; display: flex; align-items: center; justify-content: center; border-radius: 8px; background: var(--surface-3); color: var(--ink-2); }
-.settings-nav-item.is-active .settings-nav-ic { background: var(--surface); color: var(--accent); border: 1px solid var(--accent-line); }
-.settings-nav-ic .icon { width: 16px; height: 16px; }
-.settings-nav-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
-.settings-nav-main b { font-size: 12.5px; font-weight: var(--fw-semibold); }
-.settings-nav-main small { font-size: var(--text-2xs); color: var(--ink-3); line-height: 1.4; }
-.settings-nav-item.is-active .settings-nav-main small { color: var(--accent-strong); opacity: .8; }
-.settings-nav-arrow { flex: none; color: var(--accent); display: flex; }
-.settings-nav-arrow .icon { width: 13px; height: 13px; }
+.settings-tab .icon { width: 14px; height: 14px; color: var(--ink-3); }
+.settings-tab.is-on .icon { color: var(--accent-strong); }
 .settings-main { min-width: 0; }
 .settings-stack { display: flex; flex-direction: column; gap: 14px; }
 .settings-banner { margin: 0; }
@@ -1940,26 +1935,16 @@ code.kv-value { font-family: var(--font-mono); font-size: var(--text-2xs); }
 
 /* ---------------------------------------------------------------- 响应式 */
 @media (max-width: 1280px) {
-  .settings-layout { grid-template-columns: 210px minmax(0, 1fr); }
-  .settings-nav-main small { display: none; }
   .provider-meta { grid-template-columns: 1fr; }
   .notify-stats { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .outbox-row { grid-template-columns: 104px minmax(0, 1fr) 54px 58px minmax(70px, auto) auto; gap: 8px; }
 }
 @media (max-width: 1100px) {
-  .settings-layout { grid-template-columns: 188px minmax(0, 1fr); gap: 12px; }
-  .settings-nav-item { padding: 8px; gap: 8px; }
-  .settings-nav-arrow { display: none; }
   .acct-grid { grid-template-columns: repeat(auto-fill, minmax(270px, 1fr)); }
   .notify-privacy .select { width: 180px; }
   .quiet-row .quiet-sev { width: 220px; }
 }
 @media (max-width: 960px) {
-  .settings-layout { grid-template-columns: 1fr; }
-  .settings-nav { position: static; flex-direction: row; overflow-x: auto; gap: 2px; }
-  .settings-nav-item { width: auto; flex: none; white-space: nowrap; }
-  .settings-nav-main small, .settings-nav-arrow { display: none; }
-  .settings-nav-ic { width: 26px; height: 26px; }
   .rule-grid { grid-template-columns: 1fr; }
   .about-grid { grid-template-columns: 1fr; }
   .pool-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -2543,19 +2528,10 @@ select.fs-select-native {
     animation: navIndicatorIn var(--dur-enter) var(--ease-motion) both;
   }
 
-  /* ---- 设置页左侧 tab：背景 / 颜色过渡 + 选中箭头横向淡入 ---- */
-  .settings-nav-item {
-    transition:
-      background var(--dur-ui) var(--ease-motion),
-      color var(--dur-ui) var(--ease-motion);
+  /* ---- 设置页顶部 tab：与报告中心一致的过渡（图标随选中态变色） ---- */
+  .settings-tab .icon {
+    transition: color var(--dur-ui) var(--ease-motion);
   }
-  .settings-nav-ic {
-    transition:
-      background var(--dur-ui) var(--ease-motion),
-      color var(--dur-ui) var(--ease-motion),
-      border-color var(--dur-ui) var(--ease-motion);
-  }
-  .settings-nav-arrow { animation: navArrowIn var(--dur-ui) var(--ease-motion) both; }
 
   /* ---- 顶栏状态 chip：状态类切换时颜色渐变，不再硬切 ---- */
   .status-chip {
