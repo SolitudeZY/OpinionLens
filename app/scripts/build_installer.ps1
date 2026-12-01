@@ -24,6 +24,13 @@
 .PARAMETER SkipVerify
     只构建，不做静默安装 / 截图验证。
 
+.PARAMETER CI
+    CI 适配开关（发布流水线用）：构建完成后额外写
+    `build/installer/output/build-summary.json`（version / installer / size_bytes / size_mb /
+    sha256 / compression / staging_mb / built_at），并打印一行 `##BUILD_SUMMARY##<json>`，
+    供 GitHub Actions 直接读取而不用解析控制台输出。
+    不改变任何构建行为（压缩级别、清理、验证流程都不变）。
+
 .PARAMETER SkipPrune
     透传给 build_pack_resources.ps1：staging 不剪裁（保留测试/文档/开发工具/重复 node）。
     仅用于排查「剪裁后某能力不可用」，正常运行构建不要加。
@@ -64,6 +71,7 @@ param(
     [switch]$SkipResources,
     [switch]$Clean,
     [switch]$SkipVerify,
+    [switch]$CI,
     [switch]$SkipSidecarVerify,
     [switch]$SkipPrune,
     [switch]$KeepInstall,
@@ -292,6 +300,27 @@ $unpacked = Join-Path $OutputDir 'win-unpacked'
 if (Test-Path -LiteralPath $unpacked) {
     $unpackedMB = Get-SizeMB ((Get-ChildItem -LiteralPath $unpacked -Recurse -File | Measure-Object Length -Sum).Sum)
     Note ("win-unpacked（安装后体积参考）：{0} MB" -f $unpackedMB)
+}
+
+# CI：把产物信息写成机器可读摘要，发布流水线（.github/workflows/release.yml）直接读取，
+# 不用去解析控制台输出；同时打印一行 ##BUILD_SUMMARY##<json> 便于看日志。
+if ($CI) {
+    $productVersion = (Get-Content -LiteralPath (Join-Path $Desktop 'package.json') -Raw | ConvertFrom-Json).version
+    $summary = [ordered]@{
+        version        = $productVersion
+        installer      = $setup.Name
+        installer_path = $setup.FullName
+        size_bytes     = [long]$setup.Length
+        size_mb        = $setupMB
+        sha256         = $setupHash
+        compression    = $Compression
+        staging_mb     = $resSizeMB
+        built_at       = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+    }
+    $summaryPath = Join-Path $OutputDir 'build-summary.json'
+    $summary | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $summaryPath -Encoding utf8
+    Write-Host ("##BUILD_SUMMARY##" + ($summary | ConvertTo-Json -Compress -Depth 4))
+    Ok ("CI 构建摘要：{0}" -f $summaryPath)
 }
 
 # -----------------------------------------------------------------------------

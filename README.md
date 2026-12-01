@@ -10,6 +10,7 @@
 
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D4?logo=windows&logoColor=white)](#快速开始)
 [![CI](https://github.com/SolitudeZY/OpinionLens/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/SolitudeZY/OpinionLens/actions/workflows/ci.yml)
+[![Release pipeline](https://github.com/SolitudeZY/OpinionLens/actions/workflows/release.yml/badge.svg)](https://github.com/SolitudeZY/OpinionLens/actions/workflows/release.yml)
 [![Electron](https://img.shields.io/badge/Electron-45-47848F?logo=electron&logoColor=white)](app/desktop/package.json)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](app/sidecar/README.md)
 [![Release](https://img.shields.io/badge/release-0.7.0-blue)](CHANGELOG.md)
@@ -71,6 +72,8 @@
 - **应用内更新检查**：主进程代查 GitHub Release（`app/desktop/update.js` 负责版本比较与资产挑选，可离线单测），
   支持打开发布页或下载安装包后运行，未签名构建同样可用；
 - **Windows 安装包**：electron-builder 生成 NSIS 安装包（per-user 安装、免管理员、内置便携 Python 运行时）；
+- **CI 发版流水线**：push `v*` tag → GitHub Actions 自动装依赖、建 staging、出安装包并创建 Release
+  （[Release 流水线](https://github.com/SolitudeZY/OpinionLens/actions/workflows/release.yml)），客户端「检查更新」即可看到；
 - **离线自测**：engine / exporter / report / sidecar / Electron 截图多组断言，跑 `selftest.ps1` 即可回归；
 - **持续集成**：GitHub Actions 在 Windows 上跑 `compileall` + JS 语法检查 + 6 个离线测试套件 + selftest（[CI 状态](https://github.com/SolitudeZY/OpinionLens/actions/workflows/ci.yml)）；
 - **可观测性**：结构化事件协议、任务日志落盘、离线自测可复现；
@@ -369,7 +372,9 @@ A：全部保存在本机（源码运行为 `app/data/`，安装版为 `%APPDATA
 **Q：怎么更新到新版本？版本号是怎么定的？**
 A：设置 → 关于 → 软件更新 →「检查更新」，对比的是 GitHub Release 的 tag 与本地 `package.json` 的 version：
 有新版本可就地下载安装包（带进度）或打开发布页手动下载。发布侧用 `scripts/bump_version.ps1 -Version x.y.z`
-一次改全版本号，再打 `v<version>` tag 发 Release；完整流程见 [`docs/发布与自动更新.md`](docs/发布与自动更新.md)。
+一次改全版本号，然后 `git tag v<version> && git push --tags` —— **push tag 即触发 CI 发布流水线**
+（`.github/workflows/release.yml`，约 20–30 分钟）自动构建安装包并创建 Release，无需本地出包；
+完整流程见 [`docs/发布与自动更新.md`](docs/发布与自动更新.md#5-发布流程ci推荐做法)。
 
 **Q：支持 macOS / Linux 吗？**
 A：暂不支持。当前仅面向 Windows 10/11（依赖系统 Edge 与 Windows 打包链路）。
