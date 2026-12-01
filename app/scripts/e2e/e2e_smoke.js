@@ -89,8 +89,20 @@ async function main() {
     await waitFor(`FS.mode === '${expected}'`, MODE === 'no-sidecar' ? 25000 : 45000, `FS.mode === '${expected}'`);
     if (MODE === 'no-sidecar') {
       const readiness = await client.evaluate(`!!document.querySelector('.readiness')`);
-      if (!readiness) throw new Error('no-sidecar 模式下未渲染「本地服务未就绪」引导页');
-      return { detail: `mode=${expected} · 引导页已渲染` };
+      if (!readiness) throw new Error('no-sidecar 模式下未渲染引导页');
+      // 调试模式（--no-sidecar）是显式开关：服务永远不会起来，不应该每 3 秒空转重试
+      const first = await client.evaluate(`(function () {
+        var row = document.querySelector('[data-readiness-retry]');
+        return { text: row ? row.textContent : '', attempts: (window.FS && window.FS.connectAttempts) || 0, timers: window.FS && window.FS.timers ? window.FS.timers.size() : -1 };
+      })()`);
+      await new Promise((resolve) => setTimeout(resolve, 4000));
+      const later = await client.evaluate(`(function () {
+        var row = document.querySelector('[data-readiness-retry]');
+        return { text: row ? row.textContent : '', attempts: (window.FS && window.FS.connectAttempts) || 0, timers: window.FS && window.FS.timers ? window.FS.timers.size() : -1 };
+      })()`);
+      if (!/不自动重试/.test(first.text)) throw new Error(`调试模式应提示「不自动重试」，实际：${first.text}`);
+      if (later.attempts !== first.attempts) throw new Error(`调试模式仍在重试：${first.attempts} → ${later.attempts}`);
+      return { detail: `mode=${expected} · 引导页已渲染 · 不自动重试（attempts 稳定在 ${later.attempts}，timers=${later.timers}）` };
     }
     return { detail: `mode=${expected} · sidecar 已连接` };
   });

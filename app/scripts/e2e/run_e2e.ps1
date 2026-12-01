@@ -4,7 +4,8 @@
 
 .DESCRIPTION
   - 启动前移除 ELECTRON_RUN_AS_NODE（DSH / 某些环境会注入，否则 electron.exe 会以 node 模式运行）。
-  - 用 app/desktop/node_modules/.bin/electron.cmd 启动：`electron.cmd . --dev --remote-debugging-port=<port>`
+  - 用 app/desktop/node_modules/.bin/electron.cmd 启动：`electron.cmd . --dev --remote-debugging-port=<port> --e2e-hidden`
+    （--e2e-hidden 让窗口永不显示，避免测试窗口抢用户焦点/占屏幕）
     （-NoSidecar 追加 --no-sidecar；CI 无 MediaCrawler，必须用该开关）。
   - 轮询 CDP（http://127.0.0.1:<port>/json/list）直到 renderer 的 index.html 目标出现。
   - 跑 e2e_smoke.js，finally 里按「启动 PID 进程树 + 命令行含该端口的 electron.exe」清理，
@@ -163,7 +164,7 @@ $cleanup = $null
 $resultsPayload = $null
 
 try {
-  $electronArgs = @('.', '--dev', "--remote-debugging-port=$Port")
+  $electronArgs = @('.', '--dev', "--remote-debugging-port=$Port", '--e2e-hidden')
   if ($NoSidecar) { $electronArgs += '--no-sidecar' }
   $commandLine = 'node_modules\.bin\electron.cmd ' + ($electronArgs -join ' ')
   Write-Step "启动：cmd /d /s /c `"$commandLine`"（cwd=$desktopDir）"

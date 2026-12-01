@@ -553,9 +553,10 @@
      引导页：服务未就绪（不白屏）
      ====================================================================== */
   function renderReadiness(viewEl) {
+    var skipped = !!(FS.info && FS.info.sidecar && FS.info.sidecar.skipped);
     var baseUrl = FS.info && FS.info.baseUrl
       ? FS.info.baseUrl
-      : (FS.info && FS.info.sidecar && FS.info.sidecar.skipped ? '（已跳过 sidecar：--no-sidecar 调试模式）' : '（sidecar 未就绪）');
+      : (skipped ? '（已跳过 sidecar：--no-sidecar 调试模式）' : '（sidecar 未就绪）');
     var dataDir = FS.dataDir() || '（尚未获取）';
     var err = FS.lastError || '本地服务尚未响应';
     var attempts = FS.connectAttempts;
@@ -564,7 +565,10 @@
       '<div class="readiness"><div class="readiness-card">' +
         '<div class="readiness-head">' +
           '<div class="readiness-ic">' + FS.icon('server') + '</div>' +
-          '<div><h2>本地服务未就绪</h2><p>桌面端需要本机 sidecar（FastAPI）提供采集能力。UI 已正常加载，正在等待本地服务启动。</p></div>' +
+          '<div><h2>' + (skipped ? '界面调试模式（已跳过本地服务）' : '本地服务未就绪') + '</h2>' +
+            '<p>' + (skipped
+              ? '当前以 <code>--no-sidecar</code> 启动，界面可正常浏览，但采集 / 登录 / 报告等能力不可用，且<strong>不会自动重试</strong>。'
+              : '桌面端需要本机 sidecar（FastAPI）提供采集能力。UI 已正常加载，正在等待本地服务启动。') + '</p></div>' +
         '</div>' +
         '<div class="readiness-body">' +
           '<ol>' +
@@ -576,18 +580,31 @@
             '<div class="diag-row"><span>服务地址</span><b>' + FS.escape(baseUrl) + '</b></div>' +
             '<div class="diag-row"><span>数据目录</span><b>' + FS.escape(dataDir) + '</b></div>' +
             '<div class="diag-row"><span>最近错误</span><b data-readiness-error>' + FS.escape(err) + '</b></div>' +
-            '<div class="diag-row"><span>重试情况</span><b data-readiness-retry>已尝试 ' + attempts + ' 次' + (retryIn > 0 ? ' · ' + retryIn + ' 秒后自动重试' : '') + '</b></div>' +
+            '<div class="diag-row"><span>重试情况</span><b data-readiness-retry>' + (skipped
+              ? '不自动重试（--no-sidecar 调试模式）'
+              : '已尝试 ' + attempts + ' 次' + (retryIn > 0 ? ' · ' + retryIn + ' 秒后自动重试' : '')) + '</b></div>' +
           '</div>' +
           '<div class="readiness-actions">' +
-            '<button class="btn btn-primary" id="btn-reconnect">' + FS.icon('refresh') + '重新连接</button>' +
+            (skipped
+              ? '<button class="btn btn-primary" id="btn-copy-start">' + FS.icon('terminal') + '复制启动命令</button>'
+              : '<button class="btn btn-primary" id="btn-reconnect">' + FS.icon('refresh') + '重新连接</button>') +
             '<button class="btn btn-ghost" id="btn-copy-error">' + FS.icon('info') + '复制错误信息</button>' +
             '<button class="btn btn-quiet" id="btn-reload">' + FS.icon('activity') + '重新加载界面</button>' +
           '</div>' +
-          '<div class="readiness-hint">提示：该页面每 3 秒自动重试一次；若 sidecar 尚未开发完成，可先双击 renderer/index.html 查看静态预览 UI。</div>' +
+          '<div class="readiness-hint">' + (skipped
+            ? '提示：调试模式不会自动重试。需要采集能力时请关闭窗口，改用 <code>scripts\\dev.ps1</code> 或 <code>npm start</code> 启动完整服务。'
+            : '提示：该页面每 3 秒自动重试一次；若 sidecar 尚未开发完成，可先双击 renderer/index.html 查看静态预览 UI。') + '</div>' +
         '</div>' +
       '</div></div>';
     var reconnect = $('#btn-reconnect');
     if (reconnect) reconnect.addEventListener('click', function () { FS.reconnect(true); });
+    var copyStart = $('#btn-copy-start');
+    if (copyStart) copyStart.addEventListener('click', function () {
+      FS.copyText(skipped
+        ? 'cd app\\desktop && npm start   # 或：pwsh scripts\\dev.ps1'
+        : 'npm start');
+      FS.toast({ tone: 'info', title: '启动命令已复制', text: '关闭本窗口后在仓库根目录执行即可启动完整服务。' });
+    });
     var copy = $('#btn-copy-error');
     if (copy) copy.addEventListener('click', function () {
       FS.copyText('【舆见】本地服务未就绪\n服务地址：' + baseUrl + '\n数据目录：' + dataDir + '\n错误：' + err);
@@ -601,7 +618,11 @@
     var el = document.querySelector('[data-readiness-retry]');
     if (!el) return;
     var retryIn = Math.max(0, Math.ceil((FS.retryAt - Date.now()) / 1000));
-    el.textContent = '已尝试 ' + FS.connectAttempts + ' 次' + (retryIn > 0 ? ' · ' + retryIn + ' 秒后自动重试' : '');
+    if (FS.info && FS.info.sidecar && FS.info.sidecar.skipped) {
+      el.textContent = '不自动重试（--no-sidecar 调试模式）';
+    } else {
+      el.textContent = '已尝试 ' + FS.connectAttempts + ' 次' + (retryIn > 0 ? ' · ' + retryIn + ' 秒后自动重试' : '');
+    }
     var errEl = document.querySelector('[data-readiness-error]');
     if (errEl && FS.lastError) errEl.textContent = FS.lastError;
   }
@@ -726,7 +747,16 @@
       FS.setSidebarService();
       FS.renderTopbar();
       FS.applyPage(FS.page);
-      scheduleRetry();
+      // --no-sidecar 是显式调试开关：服务永远不会起来，继续每 3 秒重试只会白烧定时器
+      if (FS.info && FS.info.sidecar && FS.info.sidecar.skipped) {
+        FS.retryAt = 0;
+        FS.timers.clear(FS.retryTimer);
+        FS.timers.clear(FS.retryCountdownTimer);
+        FS.retryTimer = null;
+        FS.retryCountdownTimer = null;
+      } else {
+        scheduleRetry();
+      }
       return false;
     }
   };

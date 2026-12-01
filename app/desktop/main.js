@@ -22,7 +22,7 @@ const fs = require('node:fs');
 const https = require('node:https');
 const os = require('node:os');
 const path = require('node:path');
-const { isNewer, pickInstallerAsset } = require('./update');
+const { isNewer, pickInstallerAsset, shouldAutoCheck, isActionable, versionKey, AUTO_CHECK_INTERVAL_MS } = require('./update');
 
 // -----------------------------------------------------------------------------
 // 路径与常量
@@ -761,6 +761,9 @@ async function preloadSelfCheck(win) {
   }
 }
 
+/** e2e / 调试专用：`--e2e-hidden` 时窗口永不显示（不抢焦点、不占用户屏幕）。 */
+const E2E_HIDDEN = process.argv.includes('--e2e-hidden') || String(process.env.OPINIONLENS_E2E_HIDDEN || '') === '1';
+
 async function createMainWindow() {
   appendMainLog('createMainWindow：begin');
   const window = new BrowserWindow({
@@ -818,6 +821,10 @@ async function createMainWindow() {
   });
 
   window.once('ready-to-show', () => {
+    if (E2E_HIDDEN) {
+      appendMainLog('createMainWindow：ready-to-show → 保持隐藏（--e2e-hidden）');
+      return;
+    }
     appendMainLog('createMainWindow：ready-to-show → show');
     window.show();
   });
@@ -864,6 +871,116 @@ const UPDATE_REPO = process.env.FS_UPDATE_REPO || 'SolitudeZY/OpinionLens';
 const UPDATE_TIMEOUT_MS = 12_000;
 const UPDATE_DOWNLOAD_TIMEOUT_MS = 60_000;
 const ALLOWED_DOWNLOAD_HOSTS = ['github.com', 'objects.githubusercontent.com', 'githubusercontent.com', 'codeload.github.com'];
+
+// ---- 自动检查 / 跳过版本（状态与 Electron 的 userData 同目录：app/data/electron 或 %APPDATA%\OpinionLens\electron）
+const UPDATE_STATE_PATH = path.join(app.getPath('userData'), 'update-state.json');
+const AUTO_CHECK_DELAY_MS = 10_000;              // 启动后 10s 再查，别和首屏/登录抢网络
+/** 静默安装灰度/调试开关：=1 时 silent 分支只写日志、不真的 spawn 安装包（CI / 本地验证用） */
+const UPDATE_DRY_RUN = process.env.OPINIONLENS_UPDATE_DRY_RUN === '1';
+/** 测试/离线演示：=v9.9.9 时 fetchLatestRelease 直接返回假 Release（CI 与 CDP 验证「有更新」分支用） */
+const UPDATE_FAKE_LATEST = String(process.env.OPINIONLENS_UPDATE_FAKE_LATEST || '').trim();
+const UPDATE_STATE_DEFAULT = { autoCheckEnabled: true, lastCheckAt: 0, skippedVersion: '', lastSeenVersion: '' };
+
+/** 最近一次自动检查的结果（只放内存，随进程生灭；持久化的只有上面四个字段） */
+let autoCheckResult = null;
+let autoCheckTimer = null;
+
+function readUpdateState() {
+  try {
+    const data = JSON.parse(fs.readFileSync(UPDATE_STATE_PATH, 'utf8'));
+    return {
+      autoCheckEnabled: data && data.autoCheckEnabled !== false,
+      lastCheckAt: Number(data && data.lastCheckAt) || 0,
+      skippedVersion: versionKey(data && data.skippedVersion),
+      lastSeenVersion: versionKey(data && data.lastSeenVersion),
+    };
+  } catch (_) {
+    return { ...UPDATE_STATE_DEFAULT };
+  }
+}
+
+function writeUpdateState(patch) {
+  const next = { ...readUpdateState(), ...(patch || {}) };
+  next.skippedVersion = versionKey(next.skippedVersion);
+  next.lastSeenVersion = versionKey(next.lastSeenVersion);
+  try {
+    fs.mkdirSync(path.dirname(UPDATE_STATE_PATH), { recursive: true });
+    fs.writeFileSync(UPDATE_STATE_PATH, `${JSON.stringify(next, null, 2)}\n`, 'utf8');
+  } catch (error) {
+    appendMainLog(`写 update-state.json 失败：${error.message}`);
+  }
+  return next;
+}
+
+/** 把一次 Release 查询结果整理成 renderer 能直接用的形状（与 app:checkUpdate 的返回一致） */
+function toUpdateResult(release, current, extra) {
+  const hasUpdate = isNewer(current, release.tag);
+  return {
+    current,
+    tag: release.tag,
+    latest: versionKey(release.tag),
+    hasUpdate,
+    releaseUrl: release.htmlUrl,
+    releaseName: release.name,
+    notes: String(release.notes || '').slice(0, 4000),
+    publishedAt: release.publishedAt,
+    download: release.download || null,
+    source: release.source,
+    warning: release.warning || '',
+    ...(extra || {}),
+  };
+}
+
+/**
+ * 启动后的静默自动检查：每天最多一次（update.js 的 shouldAutoCheck 判定），
+ * 有可操作更新时不弹窗，只通过 app:updateAvailable 推给设置页。
+ */
+async function runAutoCheck(trigger) {
+  const st = readUpdateState();
+  const now = Date.now();
+  if (!shouldAutoCheck({ enabled: st.autoCheckEnabled, lastCheckAt: st.lastCheckAt, now, intervalMs: AUTO_CHECK_INTERVAL_MS })) {
+    appendMainLog(`自动检查更新：跳过（trigger=${trigger || 'startup'}, autoCheckEnabled=${st.autoCheckEnabled}, lastCheckAt=${st.lastCheckAt || '从未'}）`);
+    return null;
+  }
+  const current = app.getVersion();
+  try {
+    const release = await fetchLatestRelease();
+    const result = toUpdateResult(release, current, { auto: true });
+    const actionable = result.hasUpdate && isActionable(result.latest, st.skippedVersion);
+    autoCheckResult = { ...result, actionable };
+    writeUpdateState({ lastCheckAt: now, lastSeenVersion: versionKey(current) });
+    appendMainLog(`自动检查更新：当前 v${current} / 最新 ${release.tag}（hasUpdate=${result.hasUpdate}, actionable=${actionable}, source=${release.source}）`);
+    if (actionable && mainWindow && !mainWindow.isDestroyed()) {
+      try {
+        mainWindow.webContents.send('app:updateAvailable', {
+          tag: release.tag,
+          latest: result.latest,
+          current,
+          hasUpdate: true,
+          notes: String(result.notes || '').slice(0, 800),
+          releaseUrl: result.releaseUrl,
+          download: result.download,
+          source: result.source,
+        });
+      } catch (error) {
+        appendMainLog(`推送 app:updateAvailable 失败：${error.message}`);
+      }
+    }
+    return autoCheckResult;
+  } catch (error) {
+    writeUpdateState({ lastCheckAt: now });
+    appendMainLog(`自动检查更新失败：${error.message}`);
+    return null;
+  }
+}
+
+function scheduleAutoCheck() {
+  clearTimeout(autoCheckTimer);
+  autoCheckTimer = setTimeout(() => {
+    runAutoCheck('startup').catch((error) => appendMainLog(`自动检查更新异常：${error.message}`));
+  }, AUTO_CHECK_DELAY_MS);
+  if (autoCheckTimer.unref) autoCheckTimer.unref();
+}
 
 function userAgent() {
   return `OpinionLens/${app.getVersion()} (+https://github.com/${UPDATE_REPO})`;
@@ -921,6 +1038,25 @@ function httpResolveLatestTag(timeoutMs = UPDATE_TIMEOUT_MS) {
  * @returns {Promise<{source:string, tag:string, name:string, notes:string, htmlUrl:string, publishedAt:string, download:object|null, warning?:string}>}
  */
 async function fetchLatestRelease() {
+  /* 测试/离线演示：OPINIONLENS_UPDATE_FAKE_LATEST=v9.9.9 时直接返回一条假 Release，
+     用于 CI / CDP 验证「有更新」分支（不会真的联网，也不影响正常发行）。 */
+  if (UPDATE_FAKE_LATEST) {
+    const tag = UPDATE_FAKE_LATEST.startsWith('v') ? UPDATE_FAKE_LATEST : `v${UPDATE_FAKE_LATEST}`;
+    const version = tag.replace(/^[vV]+/, '');
+    return {
+      source: 'fake',
+      tag,
+      name: `v${version}（测试用）`,
+      notes: '- 测试用更新说明（OPINIONLENS_UPDATE_FAKE_LATEST）',
+      htmlUrl: `https://github.com/${UPDATE_REPO}/releases/tag/${tag}`,
+      publishedAt: new Date().toISOString(),
+      download: {
+        name: `OpinionLens-Setup-${version}.exe`,
+        size: 73400320,
+        url: `https://github.com/${UPDATE_REPO}/releases/download/${tag}/OpinionLens-Setup-${version}.exe`,
+      },
+    };
+  }
   const apiUrl = `https://api.github.com/repos/${UPDATE_REPO}/releases/latest`;
   try {
     const release = await httpGetJson(apiUrl);
@@ -1184,7 +1320,8 @@ function registerIpc() {
     }
   });
 
-  ipcMain.handle('app:runUpdateInstaller', async (_event, filePath) => {
+  ipcMain.handle('app:runUpdateInstaller', async (_event, filePath, options) => {
+    const silent = !!(options && options.silent);
     if (typeof filePath !== 'string' || !filePath.trim()) {
       return { ok: false, error: '安装包路径无效' };
     }
@@ -1194,10 +1331,113 @@ function registerIpc() {
       return { ok: false, error: '只允许运行本应用下载到临时目录的安装包' };
     }
     if (!fs.existsSync(abs)) return { ok: false, error: '安装包不存在，请重新下载' };
-    const error = await shell.openPath(abs);
-    if (error) return { ok: false, error };
-    appendMainLog(`已启动更新安装包：${path.basename(abs)}`);
-    return { ok: true };
+    // 沙箱/残留测试文件常见 0 字节 .exe：直接运行会弹 Windows 的「此应用无法在你的电脑上运行」。
+    // 这里先做完整性校验（MZ 头 + 体积下限），把这类误触发挡在应用内。
+    try {
+      const stat = fs.statSync(abs);
+      const minBytes = 10 * 1024 * 1024;
+      if (stat.size < minBytes) {
+        return { ok: false, error: `安装包不完整（${(stat.size / 1024).toFixed(0)} KB），请重新下载` };
+      }
+      const fd = fs.openSync(abs, 'r');
+      const head = Buffer.alloc(2);
+      try {
+        fs.readSync(fd, head, 0, 2, 0);
+      } finally {
+        fs.closeSync(fd);
+      }
+      if (head.toString('latin1') !== 'MZ') {
+        return { ok: false, error: '安装包不是有效的 Windows 可执行文件，请重新下载' };
+      }
+    } catch (error) {
+      return { ok: false, error: `校验安装包失败：${error.message}` };
+    }
+
+    /* 旧路径：打开安装向导（用户在向导里自己下一步）；silent 时才走静默安装 */
+    if (!silent) {
+      const error = await shell.openPath(abs);
+      if (error) return { ok: false, error };
+      appendMainLog(`已启动更新安装包：${path.basename(abs)}`);
+      return { ok: true, silent: false };
+    }
+
+    /* 静默安装前先停掉 sidecar：安装目录里的文件不能被 python/浏览器子进程占着 */
+    const sidecarWasRunning = !!(sidecarChild && !sidecarKilled);
+    if (sidecarWasRunning) {
+      appendMainLog('静默安装：先停止本地服务');
+      killSidecarProcessTree();
+      await new Promise((resolve) => setTimeout(resolve, 600));
+    }
+
+    if (UPDATE_DRY_RUN) {
+      appendMainLog(`静默安装（dry-run，未 spawn）：${path.basename(abs)} /S（sidecarWasRunning=${sidecarWasRunning}，参数=[/S]）`);
+      return { ok: true, silent: true, dryRun: true };
+    }
+
+    let spawnError = null;
+    try {
+      const child = spawn(abs, ['/S'], { detached: true, stdio: 'ignore', windowsHide: false });
+      child.on('error', (error) => {
+        spawnError = error;
+        appendMainLog(`静默安装 spawn 出错：${error.message}`);
+      });
+      child.unref();
+      /* 给 ENOENT / 权限错误一点时间冒出来，避免「没装成却先退出了应用」 */
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      if (spawnError) return { ok: false, error: `启动静默安装失败：${spawnError.message}` };
+      appendMainLog(`静默安装已启动：${path.basename(abs)} /S（per-user，无需管理员；安装完成后由安装包自动拉起新版本）`);
+      /* NSIS runAfterFinish 会在装完后拉起新版本，所以这里直接退出，不要自己 relaunch（否则起两个实例打架） */
+      setTimeout(() => { app.quit(); }, 300);
+      return { ok: true, silent: true };
+    } catch (error) {
+      appendMainLog(`静默安装失败：${error.message}`);
+      return { ok: false, error: `启动静默安装失败：${error.message}` };
+    }
+  });
+
+  // ---- 自动检查更新 / 跳过版本 ----------------------------------------------
+  ipcMain.handle('app:getUpdateState', () => {
+    const st = readUpdateState();
+    const latest = autoCheckResult
+      ? {
+          tag: autoCheckResult.tag,
+          latest: autoCheckResult.latest,
+          current: autoCheckResult.current,
+          hasUpdate: autoCheckResult.hasUpdate,
+          actionable: autoCheckResult.actionable,
+          notes: autoCheckResult.notes,
+          releaseUrl: autoCheckResult.releaseUrl,
+          download: autoCheckResult.download,
+          source: autoCheckResult.source,
+          warning: autoCheckResult.warning,
+        }
+      : null;
+    return {
+      autoCheckEnabled: st.autoCheckEnabled,
+      lastCheckAt: st.lastCheckAt,
+      skippedVersion: st.skippedVersion,
+      lastSeenVersion: st.lastSeenVersion,
+      latest,
+      updateStatePath: UPDATE_STATE_PATH,
+      dryRun: UPDATE_DRY_RUN,
+    };
+  });
+
+  ipcMain.handle('app:skipUpdate', (_event, payload) => {
+    const requested = versionKey(payload && payload.version);
+    const fallback = versionKey(autoCheckResult && (autoCheckResult.latest || autoCheckResult.tag));
+    const version = requested || fallback;
+    if (!version) return { ok: false, error: '版本号无效' };
+    writeUpdateState({ skippedVersion: version });
+    appendMainLog(`已跳过版本 v${version}（后续自动检查不再提示该版本）`);
+    return { ok: true, skippedVersion: version };
+  });
+
+  ipcMain.handle('app:setAutoUpdate', (_event, payload) => {
+    const enabled = !!(payload && payload.enabled);
+    writeUpdateState({ autoCheckEnabled: enabled });
+    appendMainLog(`自动检查更新：${enabled ? '已开启' : '已关闭'}`);
+    return { ok: true, autoCheckEnabled: enabled };
   });
 
   // ---- 数据目录 ------------------------------------------------------------
@@ -1324,6 +1564,9 @@ app.whenReady().then(async () => {
   }
 
   await createMainWindow();
+
+  /* 启动后静默检查一次更新（每天上限一次；有更新只推事件，不弹窗打扰） */
+  scheduleAutoCheck();
 
   if (CLI.dev && !CLI.screenshotPath) {
     mainWindow?.webContents.openDevTools({ mode: 'detach' });
