@@ -209,6 +209,14 @@
     test: function (id) {
       return Api._request('/api/llm/providers/' + encodeURIComponent(id) + '/test', { method: 'POST', timeout: 60000 });
     },
+    /** 未保存也能测：直接用表单里的 kind/base_url/model/api_key（或 provider_id 复用已存密钥），超时同 test */
+    probe: function (body) {
+      return Api._request('/api/llm/providers/probe', { method: 'POST', body: body || {}, timeout: 60000 });
+    },
+    /** 拉取服务端可用模型列表（部分服务不提供该接口 → NO_MODELS_ENDPOINT） */
+    models: function (body) {
+      return Api._request('/api/llm/providers/models', { method: 'POST', body: body || {}, timeout: 20000 });
+    },
     setDefault: function (id) {
       return Api._request('/api/llm/providers/' + encodeURIComponent(id) + '/default', { method: 'POST', timeout: 12000 });
     }

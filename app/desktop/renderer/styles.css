@@ -1602,6 +1602,121 @@ code.kv-value { font-family: var(--font-mono); font-size: var(--text-2xs); }
 .inline-result.is-fail { background: var(--neg-soft); border-color: var(--neg-line); color: var(--neg); }
 .inline-result.is-warn { background: var(--warn-soft); border-color: var(--warn-line); color: var(--warn); }
 
+/* ---- 模型 API 弹窗：输入框内联操作 / 模型列表浮层 ----
+   浮层走 body + position: fixed（同 datepicker），宽度与位置由 settings.js 按字段 rect 计算：
+   弹窗窄（<720px）时宽度跟随字段，列表内部滚动，"不撑破弹窗 / 不遮挡 footer"。 */
+.input-with-action { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.input-with-action .input { flex: 1 1 auto; min-width: 0; }
+.input-with-action .btn { flex: none; white-space: nowrap; }
+
+.model-picker {
+  position: fixed;
+  /* 浮层挂在 body 上，但父级场景是弹窗：必须高于 .modal-root（--z-modal=300），仍低于 toast(400) */
+  z-index: calc(var(--z-modal) + 1);
+  display: none;
+  flex-direction: column;
+  min-width: 0;                 /* 宽度由 settings.js 按字段 rect 计算（窄弹窗下跟随字段） */
+  max-width: calc(100vw - 16px);
+  border: 1px solid var(--line);
+  border-radius: var(--r-lg);
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: var(--shadow-2);
+  overflow: hidden;
+}
+.model-picker.is-open { display: flex; animation: modelPickerIn var(--dur-fast) var(--ease-out) both; }
+@keyframes modelPickerIn {
+  from { opacity: 0; transform: translateY(-4px); }
+  to   { opacity: 1; transform: none; }
+}
+
+.model-picker-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  padding: 8px;
+  border-bottom: 1px solid var(--line-soft);
+  background: var(--surface-2);
+}
+.model-picker-search {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-sm);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: var(--text-xs);
+  outline: none;
+}
+.model-picker-search:focus { border-color: var(--accent); box-shadow: var(--ring); }
+.model-picker-search::placeholder { color: var(--ink-4); }
+.model-picker-count { flex: none; font-size: var(--text-2xs); color: var(--ink-3); white-space: nowrap; }
+
+.model-picker-list {
+  max-height: 280px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.model-picker .model-option {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 8px;
+  width: 100%;
+  min-height: 28px;
+  height: auto;
+  padding: 4px 8px;
+  border: 1px solid transparent;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--ink-1);
+  font-size: var(--text-xs);
+  text-align: left;
+  cursor: pointer;
+}
+.model-picker .model-option:hover { background: var(--surface-3); }
+.model-picker .model-option.is-active { background: var(--accent-soft); border-color: var(--accent-line); color: var(--ink); }
+.model-option .model-option-id {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+}
+.model-option .model-option-label {
+  flex: none;
+  max-width: 45%;
+  margin-left: auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink-3);
+  font-size: var(--text-2xs);
+}
+.model-picker .model-option.is-active .model-option-label { color: var(--ink-2); }
+.model-picker-empty, .model-picker-more {
+  padding: 9px 8px;
+  font-size: var(--text-2xs);
+  color: var(--ink-3);
+  text-align: center;
+}
+.model-picker-more { border-top: 1px solid var(--line-soft); }
+
+.probe-result { margin-top: 12px; }
+.probe-result[hidden] { display: none; }
+
+@media (prefers-reduced-motion: reduce) {
+  .model-picker.is-open { animation: none; }
+}
+
 /* ---------------------------------------------------------------- 通知推送 */
 .notify-status-card .card-body { padding: 0; }
 .notify-stats { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 1px; background: var(--line-soft); }

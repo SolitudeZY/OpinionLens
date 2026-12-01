@@ -353,8 +353,9 @@
     return '<div class="banner banner-warn report-conn-note">' +
       '<span class="banner-icon">' + FS.icon('warn') + '</span>' +
       '<div class="banner-body"><b>模型 API 未连接</b> · 仍可生成报告，但 AI 叙述会改用本地模板（HTML 报告可正常打开与导出）。' +
-      '请在「设置 → 模型 API」中配置 provider 后重新检测，或直接使用本地模板生成报告。' +
-      '<div class="report-config-actions"><button class="btn btn-sm btn-ghost" data-act="refresh-connection">' + FS.icon('refresh') + '重新检测</button></div>' +
+      '点「前往配置」新增一个 provider，或继续用本地模板生成报告。' +
+      '<div class="report-config-actions"><button class="btn btn-sm btn-primary" data-act="open-model-setup">' + FS.icon('server') + '前往配置</button>' +
+      '<button class="btn btn-sm btn-ghost" data-act="refresh-connection">' + FS.icon('refresh') + '重新检测</button></div>' +
       '</div></div>';
   }
   function updateConnectionUI() {
@@ -1323,6 +1324,10 @@
         }
         break;
       case 'refresh-connection': loadConnection(false, true); break;
+      case 'open-model-setup':
+        if (typeof FS.openModelProviderSetup === 'function') FS.openModelProviderSetup();
+        else FS.toast({ tone: 'info', title: '请前往「设置 → 模型 API」新增 provider', duration: 3600 });
+        break;
       case 'refresh-reports': loadReports(false); break;
       case 'report-select-all': state.form.platforms = FS.PLATFORMS.map(function (p) { return p.id; }); renderPlatformChecks(); updateFormState(); break;
       case 'report-clear-all': state.form.platforms = []; renderPlatformChecks(); updateFormState(); break;

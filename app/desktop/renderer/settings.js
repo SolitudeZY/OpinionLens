@@ -1020,6 +1020,14 @@
     var editing = !!provider;
     var p = provider || { name: '', kind: 'deepseek', base_url: '', model: '', secret_configured: false, api_key_masked: '' };
     var kind = p.kind || 'deepseek';
+    var modelControl =
+      '<div class="input-with-action">' +
+        '<input class="input input-mono" id="pf-model" type="text" autocomplete="off" spellcheck="false"' +
+          ' value="' + esc(p.model) + '" placeholder="deepseek-chat">' +
+        '<button type="button" class="btn btn-sm btn-ghost" data-pick-model aria-expanded="false"' +
+          ' aria-haspopup="listbox" title="从服务端获取可用模型列表">' + FS.icon('refresh') + '获取模型</button>' +
+      '</div>' +
+      '<div class="field-hint" id="pf-model-msg"></div>';
     var body =
       '<div class="form">' +
         '<div class="form-cols">' +
@@ -1036,7 +1044,12 @@
         '</div>' +
         '<div class="form-cols">' +
           FS.ui.fieldHtml({ id: 'pf-base', label: 'Base URL', value: p.base_url, mono: true, placeholder: 'https://api.deepseek.com', hint: 'OpenAI 兼容填到 /v1 之前的根地址；DeepSeek 可留空使用官方默认。' }) +
-          FS.ui.fieldHtml({ id: 'pf-model', label: '模型名称', value: p.model, mono: true, placeholder: 'deepseek-chat', hint: '如 deepseek-chat / gpt-4o-mini / qwen2.5:7b。' }) +
+          FS.ui.fieldHtml({
+            id: 'pf-model',
+            label: '模型名称',
+            control: modelControl,
+            hint: '点「获取模型」拉取服务端列表后点选，或手动填写（如 deepseek-chat / qwen-max / gpt-4o-mini）。'
+          }) +
         '</div>' +
         secretFieldHtml({
           id: 'pf-key',
@@ -1048,19 +1061,26 @@
             : '密钥由本地服务用 Windows DPAPI 加密保存，不会明文落库或写入日志。',
           hintIsHtml: true
         }) +
-      '</div>';
+      '</div>' +
+      '<div class="probe-result" id="pf-probe-result" hidden></div>';
     openModalWith({
       title: editing ? '编辑模型 API' : '新增模型 API',
       subtitle: editing ? '修改 provider 配置；API Key 留空表示保留原值' : '配置一个可用于报告叙述的兼容 OpenAI / DeepSeek / Anthropic 协议的模型',
       size: 'lg',
       body: body,
-      footer: '<button class="btn btn-ghost" data-modal-cancel>取消</button>' +
+      footer: '<button class="btn btn-ghost" data-modal-test>' + FS.icon('check') + '测试连接</button>' +
+        '<button class="btn btn-ghost" data-modal-cancel>取消</button>' +
         '<button class="btn btn-primary" data-modal-save>' + FS.icon('check') + (editing ? '保存修改' : '创建 provider') + '</button>',
+      onClose: function () { closeModelPicker(false); },
       onMount: function (el, handle) {
         bindRevealButtons(el);
         bindKindHints(el, editing);
         el.querySelector('[data-modal-cancel]').addEventListener('click', handle.close);
         el.querySelector('[data-modal-save]').addEventListener('click', function () { saveProviderModal(el, handle, provider); });
+        var pickBtn = el.querySelector('[data-pick-model]');
+        if (pickBtn) pickBtn.addEventListener('click', function () { toggleModelPicker(el, provider, pickBtn); });
+        var testBtn = el.querySelector('[data-modal-test]');
+        if (testBtn) testBtn.addEventListener('click', function () { probeProviderForm(el, provider, testBtn); });
       }
     });
   }
@@ -1080,6 +1100,367 @@
       }
       var hint = el.querySelector('#pf-base + .field-hint, #pf-base ~ .field-hint');
       if (hint && kind === 'deepseek') hint.textContent = 'DeepSeek 可留空 Base URL / 模型名，服务端默认 https://api.deepseek.com · deepseek-chat。';
+    });
+  }
+
+  /* ---------- 模型 API：表单取值 / 错误文案 ---------- */
+  function llmApiReady(name) {
+    return !!(FS.api && FS.api.llm && typeof FS.api.llm[name] === 'function');
+  }
+  function readProviderForm(el) {
+    return {
+      kind: String(valOf(el, '#pf-kind') || 'openai_compatible'),
+      base_url: String(valOf(el, '#pf-base') || '').trim(),
+      model: String(valOf(el, '#pf-model') || '').trim(),
+      key: String(valOf(el, '#pf-key') || '').trim()
+    };
+  }
+  /** probe / models 请求体：填了 Key 就带 Key；编辑态留空则回落到 provider_id，复用已保存的密钥 */
+  function llmRequestBody(el, provider, withModel) {
+    var f = readProviderForm(el);
+    var body = { kind: f.kind, base_url: f.base_url };
+    if (withModel && f.model) body.model = f.model;
+    if (f.key) body.api_key = f.key;
+    else if (provider && provider.provider_id) body.provider_id = provider.provider_id;
+    return body;
+  }
+  /** 统一两种错误形态：抛出的 ApiError（err）与 200 响应体里的 {ok:false,error:{code,message,status}}（res） */
+  function llmErrorInfo(err, res) {
+    var bodyErr = res && res.error;
+    if (bodyErr && typeof bodyErr === 'object') {
+      return { code: String(bodyErr.code || ''), message: String(bodyErr.message || ''), status: FS.ui.numOr(bodyErr.status, 0), err: null };
+    }
+    if (typeof bodyErr === 'string' && bodyErr) return { code: '', message: bodyErr, status: 0, err: null };
+    if (err) return { code: String(err.code || ''), message: String(err.message || err), status: FS.ui.numOr(err.status, 0), err: err };
+    return { code: '', message: '', status: 0, err: null };
+  }
+  function llmErrorText(info, scope) {
+    var code = (info && info.code) || '';
+    if (code === 'INVALID_KEY') return 'API Key 无效或已过期';
+    if (code === 'MISSING_KEY') return '请先填写 API Key';
+    if (code === 'MISSING_BASE_URL') return '请先填写 Base URL';
+    if (code === 'NO_MODELS_ENDPOINT') return '该服务不提供模型列表，请手动填写模型名';
+    if (code === 'NETWORK') return '连不上模型服务，请检查 Base URL、网络或代理设置';
+    if (info && info.err) return FS.ui.apiErrNote(info.err, scope === 'models' ? '获取模型列表失败' : '连接测试失败');
+    /* 后端文案偶尔以「：」结尾但没有细节（如上游 502 空响应体），去掉悬空冒号 */
+    var message = String((info && info.message) || '').replace(/[：:]\s*$/, '');
+    return message || (scope === 'models' ? '获取模型列表失败' : '连接测试失败');
+  }
+  function setFieldMsg(el, sel, text, tone) {
+    var node = el.querySelector(sel);
+    if (!node) return;
+    node.textContent = text || '';
+    node.className = 'field-hint' + (text ? ' is-' + (tone || 'neg') : '');
+  }
+  function setBtnBusy(btn, busy, busyText) {
+    if (!btn) return;
+    if (busy) {
+      if (btn.__idleHtml === undefined) btn.__idleHtml = btn.innerHTML;
+      btn.disabled = true;
+      btn.innerHTML = '<span class="spinner"></span>' + esc(busyText || '处理中…');
+      return;
+    }
+    btn.disabled = false;
+    if (btn.__idleHtml !== undefined) {
+      btn.innerHTML = btn.__idleHtml;
+      delete btn.__idleHtml;
+    }
+  }
+
+  /* ---------- 模型列表浮层：获取 / 搜索 / 键盘 / 点选 ----------
+     浮层挂在 body 上（position: fixed），宽度与位置按字段 rect 计算，见 placeModelPicker()；
+     列表 max-height 280px 内部滚动，模型再多也不撑破弹窗、不遮挡 footer。 */
+  var MODEL_PICKER_MAX = 400;   // 单次渲染上限：上百个模型也只建 400 个节点，其余靠搜索
+  var modelPickerCtx = null;
+
+  function normalizeModels(list) {
+    return (Array.isArray(list) ? list : []).map(function (m) {
+      if (typeof m === 'string') return { id: m, label: m };
+      return { id: String((m && m.id) || ''), label: String((m && (m.label || m.id)) || '') };
+    }).filter(function (m) { return !!m.id; });
+  }
+  function toggleModelPicker(el, provider, btn) {
+    if (modelPickerCtx && modelPickerCtx.el === el) { closeModelPicker(false); return; }
+    closeModelPicker(false);
+    setFieldMsg(el, '#pf-model-msg', '');
+    if (!llmApiReady('models')) {
+      setFieldMsg(el, '#pf-model-msg', '本地服务未连接，取不到模型列表；可手动填写模型名。', 'warn');
+      FS.toast({ tone: 'warn', title: '无法获取模型列表', text: '本地服务未连接（或该接口尚未接线），可手动填写模型名后保存。' });
+      return;
+    }
+    setBtnBusy(btn, true, '获取中…');
+    FS.api.llm.models(llmRequestBody(el, provider, false)).then(function (res) {
+      var out = res || {};
+      if (!document.documentElement.contains(el)) return;
+      if (out.ok === false || (out.error && typeof out.error === 'object')) {
+        setFieldMsg(el, '#pf-model-msg', llmErrorText(llmErrorInfo(null, out), 'models'));
+        return;
+      }
+      var models = normalizeModels(out.models);
+      if (!models.length) {
+        setFieldMsg(el, '#pf-model-msg', '服务端没有返回可用模型，可手动填写模型名。', 'warn');
+        return;
+      }
+      buildModelPicker(el, models, out);
+    }).catch(function (err) {
+      if (!document.documentElement.contains(el)) return;
+      setFieldMsg(el, '#pf-model-msg', llmErrorText(llmErrorInfo(err, null), 'models'));
+    }).finally(function () {
+      setBtnBusy(btn, false);
+    });
+  }
+  function buildModelPicker(el, models, meta) {
+    var anchor = el.querySelector('.input-with-action');
+    if (!anchor) return;
+    var root = document.createElement('div');
+    root.className = 'model-picker';
+    root.setAttribute('role', 'dialog');
+    root.setAttribute('aria-label', '选择模型');
+    var total = FS.ui.numOr(meta && meta.count, models.length);
+    var truncated = !!(meta && meta.truncated) || total > 500;
+    root.innerHTML =
+      '<div class="model-picker-head">' +
+        '<input class="model-picker-search" type="text" autocomplete="off" spellcheck="false"' +
+          ' placeholder="搜索模型（id 或名称）" aria-label="搜索模型">' +
+        '<span class="model-picker-count">' + esc(truncated ? '共 ' + total + '+ 个模型' : '共 ' + total + ' 个模型') + '</span>' +
+      '</div>' +
+      '<div class="model-picker-list" role="listbox" aria-label="模型列表"></div>';
+    document.body.appendChild(root);
+
+    var ctx = {
+      el: el,
+      anchor: anchor,
+      input: el.querySelector('#pf-model'),
+      root: root,
+      listEl: root.querySelector('.model-picker-list'),
+      searchEl: root.querySelector('.model-picker-search'),
+      models: models,
+      filtered: [],
+      shown: [],
+      activeIndex: -1
+    };
+    modelPickerCtx = ctx;
+
+    ctx.onPointerDown = function (e) {
+      if (modelPickerCtx !== ctx) return;
+      if (ctx.root.contains(e.target) || anchor.contains(e.target)) return;
+      closeModelPicker(false);
+    };
+    ctx.onKeyDown = function (e) {
+      if (modelPickerCtx !== ctx) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();   // 只收起列表，不连带关掉上层弹窗
+        closeModelPicker(true);
+        return;
+      }
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        e.stopPropagation();
+        moveModelActive(e.key === 'ArrowDown' ? 1 : -1);
+        return;
+      }
+      if (e.key === 'Enter') {
+        var picked = ctx.shown[ctx.activeIndex];
+        if (!picked) return;
+        e.preventDefault();
+        e.stopPropagation();
+        pickModelOption(picked.id);
+      }
+    };
+    var raf = 0;
+    ctx.onScroll = function () {
+      if (modelPickerCtx !== ctx || raf) return;
+      raf = window.requestAnimationFrame(function () { raf = 0; placeModelPicker(); });
+    };
+    document.addEventListener('pointerdown', ctx.onPointerDown, true);
+    document.addEventListener('keydown', ctx.onKeyDown, true);
+    document.addEventListener('scroll', ctx.onScroll, true);
+    window.addEventListener('resize', ctx.onScroll);
+
+    ctx.listEl.addEventListener('click', function (e) {
+      var item = e.target && e.target.closest ? e.target.closest('.model-option') : null;
+      if (!item) return;
+      pickModelOption(item.getAttribute('data-model-id'));
+    });
+    ctx.listEl.addEventListener('mousemove', function (e) {
+      var item = e.target && e.target.closest ? e.target.closest('.model-option') : null;
+      if (!item) return;
+      var idx = FS.ui.numOr(item.getAttribute('data-index'), -1);
+      if (idx !== ctx.activeIndex) { ctx.activeIndex = idx; paintModelActive(); }
+    });
+    ctx.searchEl.addEventListener('input', function () {
+      renderModelPickerList();
+      placeModelPicker();
+    });
+
+    renderModelPickerList();
+    root.classList.add('is-open');
+    placeModelPicker();
+    /* 弹窗入场过渡（约 190ms）里量到的 rect 会差几像素：过渡结束后校正一次定位与宽度 */
+    ctx.reflowTimer = window.setTimeout(function () {
+      if (modelPickerCtx === ctx) placeModelPicker();
+    }, 240);
+    var btn = el.querySelector('[data-pick-model]');
+    if (btn) btn.setAttribute('aria-expanded', 'true');
+    /* 打开即聚焦搜索框：↑↓ / Enter / Esc 由 onKeyDown 统一接管，输入框只负责收字符 */
+    try { ctx.searchEl.focus({ preventScroll: true }); } catch (err) { /* noop */ }
+  }
+  function renderModelPickerList() {
+    var ctx = modelPickerCtx;
+    if (!ctx) return;
+    var q = String(ctx.searchEl.value || '').trim().toLowerCase();
+    ctx.filtered = q
+      ? ctx.models.filter(function (m) {
+          return m.id.toLowerCase().indexOf(q) >= 0 || String(m.label || '').toLowerCase().indexOf(q) >= 0;
+        })
+      : ctx.models.slice();
+    ctx.shown = ctx.filtered.slice(0, MODEL_PICKER_MAX);
+    ctx.activeIndex = ctx.shown.length ? 0 : -1;
+    if (!ctx.shown.length) {
+      ctx.listEl.innerHTML = '<div class="model-picker-empty">没有匹配的模型</div>';
+      return;
+    }
+    var html = ctx.shown.map(function (m, i) {
+      var hasLabel = !!m.label && m.label !== m.id;
+      return '<button type="button" class="btn btn-sm btn-ghost model-option' + (i === 0 ? ' is-active' : '') + '"' +
+        ' role="option" aria-selected="' + (i === 0 ? 'true' : 'false') + '"' +
+        ' data-index="' + i + '" data-model-id="' + esc(m.id) + '"' +
+        ' title="' + esc(hasLabel ? m.id + ' · ' + m.label : m.id) + '">' +
+        '<span class="model-option-id">' + esc(m.id) + '</span>' +
+        (hasLabel ? '<span class="model-option-label">' + esc(m.label) + '</span>' : '') +
+      '</button>';
+    }).join('');
+    if (ctx.filtered.length > ctx.shown.length) {
+      html += '<div class="model-picker-more">仅显示前 ' + ctx.shown.length + ' 个，继续输入关键字缩小范围</div>';
+    }
+    ctx.listEl.innerHTML = html;
+    ctx.listEl.scrollTop = 0;
+  }
+  function paintModelActive() {
+    var ctx = modelPickerCtx;
+    if (!ctx) return;
+    var nodes = ctx.listEl.querySelectorAll('.model-option');
+    for (var i = 0; i < nodes.length; i += 1) {
+      var on = i === ctx.activeIndex;
+      nodes[i].classList.toggle('is-active', on);
+      nodes[i].setAttribute('aria-selected', on ? 'true' : 'false');
+    }
+    var active = nodes[ctx.activeIndex];
+    if (active && active.scrollIntoView) {
+      try { active.scrollIntoView({ block: 'nearest' }); } catch (e) { /* noop */ }
+    }
+  }
+  function moveModelActive(delta) {
+    var ctx = modelPickerCtx;
+    if (!ctx || !ctx.shown.length) return;
+    var n = ctx.shown.length;
+    var next = ctx.activeIndex + delta;
+    if (next < 0) next = n - 1;
+    if (next >= n) next = 0;
+    ctx.activeIndex = next;
+    paintModelActive();
+  }
+  /** 定位：宽度对齐字段；下方空间不足时翻到上方（同 datepicker 的视口内翻转）。
+   *  下方可用空间还要避开弹窗 footer：列表只会往上长，不会盖住「取消 / 保存」。 */
+  function placeModelPicker() {
+    var ctx = modelPickerCtx;
+    if (!ctx) return;
+    var anchor = ctx.anchor;
+    if (!anchor || !document.documentElement.contains(anchor)) { closeModelPicker(false); return; }
+    var r = anchor.getBoundingClientRect();
+    var vw = window.innerWidth || document.documentElement.clientWidth;
+    var vh = window.innerHeight || document.documentElement.clientHeight;
+    if (r.bottom < 0 || r.top > vh) { closeModelPicker(false); return; }
+    var gap = 6;
+    var edge = 8;
+    /* 宽度跟随字段：窄弹窗（<720px）下列表与字段等宽；仅在视口更窄时让步 */
+    var width = Math.round(r.width);
+    if (width > vw - edge * 2) width = Math.max(140, vw - edge * 2);
+    if (width < 140) width = Math.min(140, vw - edge * 2);
+    var left = Math.round(r.left);
+    if (left + width > vw - edge) left = Math.max(edge, vw - edge - width);
+    var spaceBelow = vh - r.bottom - gap - edge;
+    var foot = ctx.el && ctx.el.querySelector ? ctx.el.querySelector('.modal-foot') : null;
+    if (foot) {
+      var footTop = foot.getBoundingClientRect().top;
+      if (footTop > r.bottom) spaceBelow = Math.min(spaceBelow, footTop - r.bottom - gap - 2);
+    }
+    var spaceAbove = r.top - gap - edge;
+    /* 下方不足 200px（约 5 行）且上方更宽裕时翻上去，避免只剩三四行可看 */
+    var flipped = spaceBelow < 200 && spaceAbove > spaceBelow;
+    var room = Math.max(120, flipped ? spaceAbove : spaceBelow);
+    ctx.root.style.width = width + 'px';
+    ctx.root.style.left = left + 'px';
+    /* 先量搜索头真实高度，再给列表分配剩余空间：head + list + 2(border) 恰好不超出可用空间 */
+    var head = ctx.root.querySelector('.model-picker-head');
+    var headH = head ? head.offsetHeight : 42;
+    ctx.listEl.style.maxHeight = Math.max(72, Math.min(280, room - headH - 2)) + 'px';
+    var height = ctx.root.offsetHeight || (room + 2);
+    var top = flipped ? Math.max(edge, r.top - gap - height) : r.bottom + gap;
+    ctx.root.style.top = Math.round(top) + 'px';
+  }
+  function closeModelPicker(restoreFocus) {
+    var ctx = modelPickerCtx;
+    if (!ctx) return;
+    modelPickerCtx = null;
+    if (ctx.reflowTimer) window.clearTimeout(ctx.reflowTimer);
+    document.removeEventListener('pointerdown', ctx.onPointerDown, true);
+    document.removeEventListener('keydown', ctx.onKeyDown, true);
+    document.removeEventListener('scroll', ctx.onScroll, true);
+    window.removeEventListener('resize', ctx.onScroll);
+    if (ctx.root && ctx.root.parentNode) ctx.root.parentNode.removeChild(ctx.root);
+    var btn = ctx.el && ctx.el.querySelector('[data-pick-model]');
+    if (btn) btn.setAttribute('aria-expanded', 'false');
+    if (restoreFocus && ctx.input && document.documentElement.contains(ctx.input)) {
+      try { ctx.input.focus({ preventScroll: true }); } catch (e) { /* noop */ }
+    }
+  }
+  function pickModelOption(id) {
+    var ctx = modelPickerCtx;
+    if (!ctx || !id) return;
+    var input = ctx.input;
+    if (input) {
+      input.value = id;
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+    setFieldMsg(ctx.el, '#pf-model-msg', '');
+    closeModelPicker(false);
+    if (input) {
+      try { input.focus({ preventScroll: true }); } catch (e) { /* noop */ }
+    }
+  }
+
+  /* ---------- 弹窗内「测试连接」：未保存也能测 ---------- */
+  function probeProviderForm(el, provider, btn) {
+    var box = el.querySelector('#pf-probe-result');
+    if (!box) return;
+    box.hidden = false;
+    if (!llmApiReady('probe')) {
+      box.innerHTML = '<span class="inline-result is-fail">' + FS.icon('x') +
+        '本地服务未连接，无法测试连接；可先保存，稍后在 provider 列表里点「测试连接」</span>';
+      return;
+    }
+    box.innerHTML = '<span class="inline-result is-warn"><span class="spinner"></span>正在测试连接（最长约 60 秒）…</span>';
+    setBtnBusy(btn, true, '测试中…');
+    FS.api.llm.probe(llmRequestBody(el, provider, true)).then(function (res) {
+      var out = res || {};
+      if (!document.documentElement.contains(el)) return;
+      if (out.ok === false || (out.error && typeof out.error === 'object')) {
+        box.innerHTML = '<span class="inline-result is-fail">' + FS.icon('x') + esc(llmErrorText(llmErrorInfo(null, out), 'probe')) + '</span>';
+        return;
+      }
+      var bits = ['连接正常'];
+      if (out.latency_ms !== null && out.latency_ms !== undefined) bits.push(Math.round(FS.ui.numOr(out.latency_ms, 0)) + 'ms');
+      if (out.reply) bits.push(String(out.reply).slice(0, 80));
+      if (out.model_used) bits.push('模型 ' + out.model_used);
+      box.innerHTML = '<span class="inline-result is-ok">' + FS.icon('check') + esc(bits.join(' · ')) + '</span>';
+    }).catch(function (err) {
+      if (!document.documentElement.contains(el)) return;
+      box.innerHTML = '<span class="inline-result is-fail">' + FS.icon('x') + esc(llmErrorText(llmErrorInfo(err, null), 'probe')) + '</span>';
+    }).finally(function () {
+      setBtnBusy(btn, false);
     });
   }
   function saveProviderModal(el, handle, provider) {
@@ -1931,13 +2312,43 @@
     openModals = [];
   }
 
+  /* ------------------------------------------------------------ 跨页入口：报告中心 → 模型 API 配置 */
+  var providerSetupAt = 0;   // >0 = 已请求：设置页下次渲染后自动打开「新增 provider」弹窗
+
+  /** 报告中心「前往配置」入口：切到设置页的 model tab 并直接打开新增 provider 弹窗（不覆盖现有配置） */
+  FS.openModelProviderSetup = function () {
+    closeModelPicker(false);
+    if (FS.currentView === FS.views.settings) {
+      if (state.tab !== 'model') switchTab('model');
+      openProviderModal(null);
+      return true;
+    }
+    providerSetupAt = Date.now();
+    if (typeof FS.go === 'function') { FS.go('settings'); return true; }
+    providerSetupAt = 0;
+    return false;
+  };
+  function takeProviderSetupRequest() {
+    if (!providerSetupAt) return false;
+    /* 路由没把设置页切过来（离线引导页 / 切页失败）时自动作废，避免以后手动进设置页突然弹窗 */
+    var fresh = (Date.now() - providerSetupAt) < 8000;
+    providerSetupAt = 0;
+    return fresh;
+  }
+
   /* ------------------------------------------------------------ 页面注册 */
   FS.views.settings = {
     render: function (el) {
       viewEl = el;
       bindPageEvents(el);
+      var setup = takeProviderSetupRequest();
+      if (setup && state.tab !== 'model') {
+        state.tab = 'model';
+        panelEnterPending = true;
+      }
       render();
       bindRevealButtons(el);
+      if (setup) openProviderModal(null);
     },
     refresh: function () {
       var tab = state.tab;
