@@ -23,8 +23,10 @@ import json
 import shutil
 import sys
 import tempfile
+import threading
 import time
 import traceback
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
@@ -43,10 +45,15 @@ from events import bus  # noqa: E402
 import state as state_mod  # noqa: E402
 from llm_client import (  # noqa: E402
     CODE_BAD_NARRATIVE,
+    CODE_BAD_RESPONSE,
     CODE_HTTP_4XX,
     CODE_HTTP_5XX,
     CODE_INVALID_CONFIG,
+    CODE_INVALID_KEY,
+    CODE_MISSING_BASE_URL,
+    CODE_MISSING_KEY,
     CODE_NETWORK,
+    CODE_NO_MODELS_ENDPOINT,
     CODE_NOT_CONFIGURED,
     CODE_NOT_FOUND,
     CODE_PARSE,
@@ -54,8 +61,11 @@ from llm_client import (  # noqa: E402
     LLMError,
     LLMService,
     LocalLLMClient,
+    MODELS_LIMIT,
     anthropic_chat_url,
     extract_json_value,
+    models_url,
+    normalize_models,
     openai_chat_url,
 )
 from report_manager import (  # noqa: E402
@@ -429,6 +439,442 @@ def _find_event(events: List[Dict[str, Any]], event_type: str, dedupe_key: str) 
         if event.get("type") == event_type and str(event.get("dedupe_key")) == dedupe_key:
             return event
     return None
+
+
+# ---------------------------------------------------------------------------
+# U1：模型列表 / 未保存凭据探测
+# ---------------------------------------------------------------------------
+class _FakeModelsServer:
+    """极简 ``GET /v1/models`` 假服务（``FakeLLMServer`` 只实现 POST chat）。
+
+    ``mode``：``ok`` / ``auth_fail``(401) / ``not_found``(404) / ``server_error``(500)；
+    ``shape``：``data``(``{data:[...]}``) / ``models``(``{models:[...]}``) / ``array``(纯数组) /
+    ``unknown``（无法识别的对象）。
+    """
+
+    def __init__(self) -> None:
+        self.mode = "ok"
+        self.shape = "data"
+        self.entries: List[Any] = []
+        self.requests: List[Dict[str, Any]] = []
+        self._lock = threading.Lock()
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def _json(self, status: int, data: Any) -> None:
+                body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                try:
+                    self.wfile.write(body)
+                except Exception:  # noqa: BLE001 - 客户端已断开
+                    pass
+
+            def do_GET(self) -> None:  # noqa: N802
+                path = self.path.split("?", 1)[0].rstrip("/")
+                with outer._lock:
+                    outer.requests.append(
+                        {
+                            "path": self.path,
+                            "authorization": self.headers.get("Authorization") or "",
+                            "x-api-key": self.headers.get("x-api-key") or "",
+                            "anthropic-version": self.headers.get("anthropic-version") or "",
+                        }
+                    )
+                if not path.endswith("/v1/models"):
+                    self._json(404, {"error": {"message": f"fake 未实现：{path}"}})
+                    return
+                mode = outer.mode
+                if mode == "auth_fail":
+                    self._json(
+                        401,
+                        {"error": {"message": "fake invalid api key", "type": "auth_error"}},
+                    )
+                    return
+                if mode == "not_found":
+                    self._json(404, {"error": {"message": "fake 没有 /v1/models 端点"}})
+                    return
+                if mode == "server_error":
+                    self._json(500, {"error": {"message": "fake model list boom"}})
+                    return
+                entries = list(outer.entries)
+                shape = outer.shape
+                if shape == "models":
+                    payload: Any = {"models": entries}
+                elif shape == "array":
+                    payload = entries
+                elif shape == "unknown":
+                    payload = {"foo": "bar"}
+                else:
+                    payload = {"object": "list", "data": entries}
+                self._json(200, payload)
+
+            def log_message(self, *_args: Any) -> None:  # noqa: D401 - 静默
+                return
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self._thread = threading.Thread(
+            target=self._server.serve_forever, name="fake-models", daemon=True
+        )
+
+    def start(self) -> "_FakeModelsServer":
+        self._thread.start()
+        return self
+
+    def stop(self) -> None:
+        try:
+            self._server.shutdown()
+            self._server.server_close()
+        except Exception:  # noqa: BLE001
+            pass
+
+    @property
+    def base_url(self) -> str:
+        host, port = self._server.server_address[:2]
+        return f"http://{host}:{port}"
+
+    def reset(self, *, mode: str = "ok", shape: str = "data") -> None:
+        with self._lock:
+            self.mode = mode
+            self.shape = shape
+            self.entries.clear()
+            self.requests.clear()
+
+    def last_request(self) -> Dict[str, Any]:
+        with self._lock:
+            return dict(self.requests[-1]) if self.requests else {}
+
+    def request_count(self) -> int:
+        with self._lock:
+            return len(self.requests)
+
+
+def _make_llm_api(llm: LLMService) -> Any:
+    """最小 FastAPI app（只挂 providers 路由）→ TestClient，用于断言「HTTP 200」。"""
+    from fastapi import FastAPI, Request  # noqa: PLC0415
+    from fastapi.responses import JSONResponse  # noqa: PLC0415
+    from fastapi.testclient import TestClient  # noqa: PLC0415
+
+    from api_providers import router as providers_router  # noqa: PLC0415
+    from engine_runner import ServiceError  # noqa: PLC0415
+
+    app = FastAPI()
+    app.state.llm = llm
+    app.include_router(providers_router)
+
+    @app.exception_handler(ServiceError)
+    async def _service_error_handler(_request: Request, exc: ServiceError) -> JSONResponse:
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"error": {"code": exc.code, "message": exc.message}},
+        )
+
+    return TestClient(app)
+
+
+def test_models_url_normalization(check: Checker, server: FakeLLMServer) -> None:
+    check.section("模型列表端点归一化")
+    host = server.base_url
+    cases = [
+        (host, host + "/v1/models"),
+        (host + "/", host + "/v1/models"),
+        (host + "/v1", host + "/v1/models"),
+        (host + "/v1/models", host + "/v1/models"),
+        (host + "/v1/chat/completions", host + "/v1/models"),
+        ("https://api.deepseek.com", "https://api.deepseek.com/v1/models"),
+        ("https://api.anthropic.com/v1/messages", "https://api.anthropic.com/v1/models"),
+        ("https://relay.example.com/api", "https://relay.example.com/api/v1/models"),
+    ]
+    for source, expected in cases:
+        check.check(
+            f"models_url({source})",
+            models_url(source) == expected,
+            f"实际 {models_url(source)}",
+        )
+    models, truncated = normalize_models(
+        [{"id": "b", "created": 2}, {"id": "a", "created": 3}, {"id": "b", "created": 9}]
+    )
+    check.check(
+        "normalize_models 去重 + created 倒序 + label 回退 id",
+        models == [{"id": "a", "label": "a"}, {"id": "b", "label": "b"}] and truncated is False,
+        json.dumps(models, ensure_ascii=False),
+    )
+
+
+def test_models(check: Checker, server: FakeLLMServer, tmp_dir: Path) -> None:
+    check.section("模型列表（POST /api/llm/providers/models）")
+    store, llm = _make_llm(tmp_dir)
+    models_server = _FakeModelsServer().start()
+    try:
+        base = models_server.base_url
+        # --- 1) 成功：三种返回体 + 去重 + label + created 排序 ---
+        models_server.reset()
+        models_server.entries = [
+            {"id": "qwen-plus", "created": 100, "display_name": "通义千问 Plus"},
+            {"id": "gpt-4o-mini", "created": 300},
+            {"id": "qwen-plus", "created": 999, "display_name": "重复条目"},
+            {"id": "claude-3-5-sonnet", "created": 200, "name": "claude-alias"},
+        ]
+        result = llm.list_models(
+            {"kind": "openai_compatible", "base_url": base, "api_key": FAKE_API_KEY}
+        )
+        check.check("模型列表成功（ok/error=None）", result["ok"] is True and result["error"] is None,
+                    json.dumps(result, ensure_ascii=False)[:200])
+        check.check(
+            "去重后 3 条，按 created 倒序，label 取 display_name/name/id",
+            result["models"] == [
+                {"id": "gpt-4o-mini", "label": "gpt-4o-mini"},
+                {"id": "claude-3-5-sonnet", "label": "claude-alias"},
+                {"id": "qwen-plus", "label": "通义千问 Plus"},
+            ],
+            json.dumps(result["models"], ensure_ascii=False),
+        )
+        check.check("count/truncated 正确", result["count"] == 3 and result["truncated"] is False,
+                    f"{result['count']}/{result['truncated']}")
+        check.check("请求路径为 {base}/v1/models", models_server.last_request().get("path") == "/v1/models",
+                    str(models_server.last_request().get("path")))
+        check.check("Bearer 鉴权头正确",
+                    models_server.last_request().get("authorization") == f"Bearer {FAKE_API_KEY}",
+                    str(models_server.last_request().get("authorization"))[:40])
+
+        for shape in ("models", "array"):
+            models_server.reset(shape=shape)
+            models_server.entries = [{"id": "m1"}, {"id": "m2"}]
+            shaped = llm.list_models(
+                {"kind": "openai_compatible", "base_url": base, "api_key": FAKE_API_KEY}
+            )
+            check.check(f"兼容返回体 {shape}", shaped["ok"] is True and shaped["count"] == 2,
+                        json.dumps(shaped, ensure_ascii=False)[:160])
+
+        models_server.reset(shape="unknown")
+        unknown = llm.list_models(
+            {"kind": "openai_compatible", "base_url": base, "api_key": FAKE_API_KEY}
+        )
+        check.check("无法识别的返回体 → LLM_BAD_RESPONSE",
+                    unknown["ok"] is False and unknown["error"]["code"] == CODE_BAD_RESPONSE,
+                    json.dumps(unknown, ensure_ascii=False)[:160])
+
+        # --- 2) 401 → INVALID_KEY（HTTP 仍是 200）---
+        models_server.reset(mode="auth_fail")
+        unauthorized = llm.list_models(
+            {"kind": "openai_compatible", "base_url": base, "api_key": "sk-wrong"}
+        )
+        check.check(
+            "401 → INVALID_KEY（models=[]/count=0/truncated=False）",
+            unauthorized["ok"] is False
+            and unauthorized["error"]["code"] == CODE_INVALID_KEY
+            and unauthorized["error"]["status"] == 401
+            and unauthorized["models"] == []
+            and unauthorized["count"] == 0
+            and unauthorized["truncated"] is False,
+            json.dumps(unauthorized, ensure_ascii=False)[:200],
+        )
+        client = _make_llm_api(llm)
+        response = client.post(
+            "/api/llm/providers/models",
+            json={"kind": "openai_compatible", "base_url": base, "api_key": "sk-wrong"},
+        )
+        body = response.json()
+        check.check("路由层 401 场景仍返回 HTTP 200 + 结构化 error",
+                    response.status_code == 200
+                    and body.get("ok") is False
+                    and body.get("error", {}).get("code") == CODE_INVALID_KEY,
+                    f"{response.status_code} {json.dumps(body, ensure_ascii=False)[:160]}")
+
+        # --- 3) 404 → NO_MODELS_ENDPOINT（前端据此提示手工填写）---
+        models_server.reset(mode="not_found")
+        missing_endpoint = llm.list_models(
+            {"kind": "openai_compatible", "base_url": base, "api_key": FAKE_API_KEY}
+        )
+        check.check("404 → NO_MODELS_ENDPOINT",
+                    missing_endpoint["ok"] is False
+                    and missing_endpoint["error"]["code"] == CODE_NO_MODELS_ENDPOINT
+                    and missing_endpoint["error"]["status"] == 404,
+                    json.dumps(missing_endpoint, ensure_ascii=False)[:200])
+
+        # --- 4) 120 条：不截断 ---
+        models_server.reset()
+        models_server.entries = [{"id": f"model-{index:03d}"} for index in range(120)]
+        many = llm.list_models(
+            {"kind": "openai_compatible", "base_url": base, "api_key": FAKE_API_KEY}
+        )
+        check.check("120 条 → count=120 且 truncated=False",
+                    many["ok"] is True and many["count"] == 120 and many["truncated"] is False
+                    and len(many["models"]) == 120,
+                    f"count={many['count']} truncated={many['truncated']}")
+
+        # --- 5) 600 条：截断到 500 ---
+        models_server.entries = [{"id": f"model-{index:03d}"} for index in range(600)]
+        huge = llm.list_models(
+            {"kind": "openai_compatible", "base_url": base, "api_key": FAKE_API_KEY}
+        )
+        check.check(
+            "600 条 → truncated=True 且最多 500 条",
+            huge["ok"] is True
+            and huge["truncated"] is True
+            and len(huge["models"]) <= MODELS_LIMIT == 500
+            and huge["count"] == len(huge["models"]) == 500,
+            f"len={len(huge['models'])} truncated={huge['truncated']}",
+        )
+
+        # --- 6) Anthropic：x-api-key + anthropic-version ---
+        models_server.reset()
+        models_server.entries = [{"id": "claude-3-5-sonnet"}]
+        anthropic_result = llm.list_models(
+            {"kind": "anthropic", "base_url": base, "api_key": "sk-ant-fake"}
+        )
+        headers = models_server.last_request()
+        check.check(
+            "Anthropic 走同一 /v1/models 路径 + x-api-key/anthropic-version",
+            anthropic_result["ok"] is True
+            and headers.get("x-api-key") == "sk-ant-fake"
+            and headers.get("anthropic-version") == "2023-06-01"
+            and headers.get("authorization") == "",
+            json.dumps(headers, ensure_ascii=False)[:200],
+        )
+
+        # --- 7) 缺少 base_url / api_key ---
+        no_base = llm.list_models({"kind": "openai_compatible", "api_key": FAKE_API_KEY})
+        check.check("openai_compatible 缺 base_url → MISSING_BASE_URL",
+                    no_base["ok"] is False and no_base["error"]["code"] == CODE_MISSING_BASE_URL,
+                    json.dumps(no_base, ensure_ascii=False)[:160])
+        no_key = llm.list_models({"kind": "openai_compatible", "base_url": base})
+        check.check("无 api_key 且无 provider_id → MISSING_KEY",
+                    no_key["ok"] is False and no_key["error"]["code"] == CODE_MISSING_KEY,
+                    json.dumps(no_key, ensure_ascii=False)[:160])
+    finally:
+        models_server.stop()
+
+
+def test_probe(check: Checker, server: FakeLLMServer, tmp_dir: Path) -> None:
+    check.section("未保存凭据探测（POST /api/llm/providers/probe）")
+    store, llm = _make_llm(tmp_dir)
+    try:
+        # --- 1) 成功：表单凭据直接用，不落库 ---
+        server.reset()
+        ok_result = llm.probe(
+            {
+                "kind": "openai_compatible",
+                "base_url": server.base_url,
+                "model": FAKE_MODEL,
+                "api_key": FAKE_API_KEY,
+            }
+        )
+        check.check(
+            "probe 成功（ok/reply=pong/model_used/error=None）",
+            ok_result["ok"] is True
+            and ok_result["reply"] == "pong"
+            and ok_result["model_used"] == FAKE_MODEL
+            and ok_result["error"] is None
+            and isinstance(ok_result["latency_ms"], int),
+            json.dumps(ok_result, ensure_ascii=False)[:200],
+        )
+        check.check("probe 未写入 provider 表（不落库）", llm.list_providers() == [])
+
+        # --- 2) 401 → INVALID_KEY ---
+        server.reset()
+        server.mode = "auth_fail"
+        bad_key = llm.probe(
+            {
+                "kind": "openai_compatible",
+                "base_url": server.base_url,
+                "model": FAKE_MODEL,
+                "api_key": "sk-wrong",
+            }
+        )
+        check.check(
+            "probe 401 → INVALID_KEY / status=401 / latency_ms=None / reply 空",
+            bad_key["ok"] is False
+            and bad_key["error"]["code"] == CODE_INVALID_KEY
+            and bad_key["error"]["status"] == 401
+            and bad_key["latency_ms"] is None
+            and bad_key["reply"] == ""
+            and bad_key["model_used"] == FAKE_MODEL,
+            json.dumps(bad_key, ensure_ascii=False)[:200],
+        )
+
+        # --- 3) 无 key 且无 provider_id → MISSING_KEY（HTTP 200）---
+        server.reset()
+        client = _make_llm_api(llm)
+        response = client.post(
+            "/api/llm/providers/probe",
+            json={
+                "kind": "openai_compatible",
+                "base_url": server.base_url,
+                "model": FAKE_MODEL,
+            },
+        )
+        body = response.json()
+        check.check(
+            "probe 缺密钥 → HTTP 200 + error.code=MISSING_KEY",
+            response.status_code == 200
+            and body.get("ok") is False
+            and body.get("error", {}).get("code") == CODE_MISSING_KEY
+            and body.get("model_used") == FAKE_MODEL,
+            f"{response.status_code} {json.dumps(body, ensure_ascii=False)[:200]}",
+        )
+        check.check("缺密钥时没有发出任何模型请求", server.count() == 0, str(server.count()))
+
+        # --- 4) provider_id + 空 api_key → 用已保存密钥 ---
+        provider = _create_provider(llm, server, api_key="sk-saved-5678")
+        check.check("已保存 provider 的 last_test_ok 初始为 None", provider["last_test_ok"] is None)
+        server.reset()
+        saved = llm.probe({"kind": "openai_compatible", "provider_id": provider["provider_id"]})
+        check.check(
+            "probe 用已保存密钥（provider_id + 空 api_key）→ 成功且回填 model",
+            saved["ok"] is True
+            and saved["reply"] == "pong"
+            and saved["model_used"] == FAKE_MODEL,
+            json.dumps(saved, ensure_ascii=False)[:200],
+        )
+        record = server.records()[-1]
+        check.check(
+            "探测请求带上已保存密钥的 Authorization 头",
+            record["headers"].get("authorization") == "Bearer sk-saved-5678",
+            str(record["headers"].get("authorization"))[:40],
+        )
+        refreshed = llm.get_provider(provider["provider_id"])
+        check.check("probe 不写 last_test_ok（仅 /test 落库）", refreshed["last_test_ok"] is None,
+                    str(refreshed["last_test_ok"]))
+
+        # --- 5) 配置错误也返回结构化结果 ---
+        server.reset()
+        no_base = llm.probe(
+            {"kind": "openai_compatible", "api_key": FAKE_API_KEY, "model": FAKE_MODEL}
+        )
+        check.check("probe 缺 base_url → MISSING_BASE_URL",
+                    no_base["ok"] is False
+                    and no_base["error"]["code"] == CODE_MISSING_BASE_URL,
+                    json.dumps(no_base, ensure_ascii=False)[:160])
+        no_model = llm.probe(
+            {"kind": "openai_compatible", "base_url": server.base_url, "api_key": FAKE_API_KEY}
+        )
+        check.check("probe 缺 model（该 kind 无默认模型）→ LLM_INVALID_CONFIG",
+                    no_model["ok"] is False
+                    and no_model["error"]["code"] == CODE_INVALID_CONFIG,
+                    json.dumps(no_model, ensure_ascii=False)[:160])
+        deepseek_default = llm.probe(
+            {"kind": "deepseek", "api_key": FAKE_API_KEY, "model": "", "base_url": server.base_url}
+        )
+        check.check(
+            "probe deepseek 空 model → 回 model_used=deepseek-chat（走 fake 服务，不联网）",
+            deepseek_default["ok"] is True
+            and deepseek_default["model_used"] == "deepseek-chat",
+            json.dumps(deepseek_default, ensure_ascii=False)[:160],
+        )
+        missing_provider = llm.probe({"kind": "openai_compatible", "provider_id": "prov_nope"})
+        check.check("probe 未知 provider_id → LLM_PROVIDER_NOT_FOUND（结构化）",
+                    missing_provider["ok"] is False
+                    and missing_provider["error"]["code"] == CODE_NOT_FOUND,
+                    json.dumps(missing_provider, ensure_ascii=False)[:160])
+        bad_kind = llm.probe({"kind": "nope", "api_key": FAKE_API_KEY})
+        check.check("probe 非法 kind → LLM_INVALID_CONFIG（结构化）",
+                    bad_kind["ok"] is False and bad_kind["error"]["code"] == CODE_INVALID_CONFIG,
+                    json.dumps(bad_kind, ensure_ascii=False)[:160])
+    finally:
+        store.close()
 
 
 # ---------------------------------------------------------------------------
@@ -1244,6 +1690,9 @@ def run(report: Any = None) -> tuple:
         test_provider_crud(check, server, tmp_root / "crud")
         test_chat_openai(check, server, tmp_root / "chat_openai")
         test_chat_anthropic(check, server, tmp_root / "chat_anthropic")
+        test_models_url_normalization(check, server)
+        test_models(check, server, tmp_root / "models")
+        test_probe(check, server, tmp_root / "probe")
         test_sentiment(check, server, tmp_root / "sentiment")
         test_narrative(check, server, tmp_root / "narrative")
         test_report_integration(check, server, tmp_root / "report")

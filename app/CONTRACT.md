@@ -424,10 +424,23 @@ info/warn（error 穿透）；默认隐私模式 `minimal`（不含关键词原�
 | PATCH/DELETE | `/api/llm/providers/{id}` | 更新/删除；`api_key` 不传=保留，`clear_secret=true` 清空 |
 | POST | `/api/llm/providers/{id}/test` | 最小 chat 探测 `{ok,latency_ms,reply,error}`（永不 500） |
 | POST | `/api/llm/providers/{id}/default` | 设为默认 |
+| POST | `/api/llm/providers/probe` | 未保存凭据也能测：`{kind,base_url,model,api_key?,provider_id?}` → `{ok,latency_ms,reply,model_used,error}`；`api_key` 缺省且有 `provider_id` 时用已保存密钥，否则 `MISSING_KEY`（永不 500） |
+| POST | `/api/llm/providers/models` | 拉取模型列表：`{kind,base_url,api_key?,provider_id?}` → `{ok,models:[{id,label}],count,truncated,error}`（永不 500） |
 
 `kind`：`openai_compatible`（含 DeepSeek/Ollama/vLLM/中转站，`{base}/chat/completions`）、
 `deepseek`（OpenAI 协议，默认 base `https://api.deepseek.com`、model `deepseek-chat`）、
 `anthropic`（`{base}/v1/messages`，`x-api-key` + `anthropic-version: 2023-06-01`）。
+
+`probe` / `models` 供「新增模型 API」弹窗使用：**接受未保存的凭据**（`api_key`/`base_url` 直接取自表单，
+不落库、不写 `last_test_*`），**永不 500**——配置错误与调用失败都返回 HTTP 200 结构化结果。
+两者 `base_url` 解析顺序：请求体 > 已保存 provider（给了 `provider_id`）> 该 kind 官方默认（仅 `deepseek`）；
+`model` 为空时取该 kind 默认模型并回填 `model_used`。错误对象为 `{code,message,status,status_code,retryable}`：
+`MISSING_KEY` / `MISSING_BASE_URL` / `INVALID_KEY`（401/403）/ `NO_MODELS_ENDPOINT`（404/405，前端据此提示手工填写）/
+`NETWORK`（不可达或超时）/ `LLM_INVALID_CONFIG`（kind 或 model 非法）/ `LLM_PROVIDER_NOT_FOUND`。
+`models` 打 `{base}/v1/models`（`base` 为 `/v1` 之前的根地址；填了 `/v1`、chat 端点或自定义路径也能归一），
+兼容 `{data:[...]}` / `{models:[...]}` / 纯数组三种返回体，按 `id` 去重、有 `created` 时按其倒序（否则保持服务端顺序）、
+`label` 取 `display_name`/`name`/`id`，上限 500 条（`truncated=true` 表示被截断），超时 15s。
+
 报告中心使用默认 provider 生成叙述（`narrative` JSON）→ 本地 `app/report_pipeline` 渲染 HTML；
 无 provider/调用失败 → 本地模板降级（`degraded`），不会阻塞其它功能。
 

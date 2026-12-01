@@ -63,6 +63,22 @@ def list_providers(request: Request) -> Dict[str, Any]:
     }
 
 
+@router.post("/api/llm/providers/probe")
+async def probe_provider(request: Request) -> Dict[str, Any]:
+    """用弹窗里填的凭据做一次 ≤16 token 的 ping；**永不 500**，失败也是 HTTP 200 结构化结果。"""
+    llm = _llm(request)
+    payload = await _json_body(request)
+    return llm.probe(payload)
+
+
+@router.post("/api/llm/providers/models")
+async def list_provider_models(request: Request) -> Dict[str, Any]:
+    """拉取 ``{base}/v1/models`` 供下拉选择；**永不 500**，失败返回结构化 error。"""
+    llm = _llm(request)
+    payload = await _json_body(request)
+    return llm.list_models(payload)
+
+
 @router.post("/api/llm/providers")
 async def create_provider(request: Request) -> Dict[str, Any]:
     llm = _llm(request)

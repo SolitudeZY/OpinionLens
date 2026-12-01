@@ -59,6 +59,8 @@ NARRATIVE_SCHEMA_VERSION = "1.0"
 DEFAULT_TIMEOUT = 120.0
 CONNECT_TIMEOUT = 10.0
 TEST_TIMEOUT = 20.0
+MODELS_TIMEOUT = 15.0
+MODELS_LIMIT = 500
 SENTIMENT_TIMEOUT = 90.0
 SENTIMENT_BATCH_SIZE = 50
 SENTIMENT_TEXT_LIMIT = 500
@@ -77,6 +79,13 @@ CODE_PARSE = "LLM_PARSE"
 CODE_BAD_RESPONSE = "LLM_BAD_RESPONSE"
 CODE_BAD_NARRATIVE = "LLM_BAD_NARRATIVE"
 CODE_UNSUPPORTED = "LLM_UNSUPPORTED"
+
+# 设置页「新增/编辑模型 API」弹窗用到的短错误码（前端按这些字符串分支，勿改名）
+CODE_INVALID_KEY = "INVALID_KEY"
+CODE_NO_MODELS_ENDPOINT = "NO_MODELS_ENDPOINT"
+CODE_MISSING_KEY = "MISSING_KEY"
+CODE_MISSING_BASE_URL = "MISSING_BASE_URL"
+CODE_NETWORK_SHORT = "NETWORK"
 
 _LOCAL_AI_GENERATED_BY = "local-llm"
 
@@ -178,6 +187,76 @@ def anthropic_chat_url(base_url: str) -> str:
     if lowered.endswith("/v1"):
         return base + "/messages"
     return base + "/v1/messages"
+
+
+def models_url(base_url: str) -> str:
+    """模型列表端点归一化：``{base}/v1/models``。
+
+    ``base`` 是「/v1 之前」的根地址；用户填了 ``/v1``、完整 chat 端点或中转站自定义路径
+    （``https://relay.example.com/api``）时也能落到同一个 ``/v1/models``。
+    """
+    base = normalize_base_url(base_url)
+    lowered = base.lower()
+    for suffix in ("/chat/completions", "/messages"):
+        if lowered.endswith(suffix):
+            base = normalize_base_url(base[: -len(suffix)])
+            lowered = base.lower()
+            break
+    if lowered.endswith("/v1/models"):
+        return base
+    if lowered.endswith("/v1"):
+        return base + "/models"
+    return base + "/v1/models"
+
+
+def _models_items(body: Any) -> List[Any]:
+    """从模型列表响应体里取出条目数组（兼容 ``{data:[...]}`` / ``{models:[...]}`` / 纯数组）。"""
+    if isinstance(body, list):
+        return body
+    if isinstance(body, dict):
+        for key in ("data", "models", "items", "result"):
+            value = body.get(key)
+            if isinstance(value, list):
+                return value
+    raise LLMError(
+        "模型列表响应无法识别（期望 {data:[...]} / {models:[...]} / 数组），"
+        "请确认 base_url 指向 OpenAI 兼容服务",
+        code=CODE_BAD_RESPONSE,
+    )
+
+
+def normalize_models(raw: Iterable[Any], limit: int = MODELS_LIMIT) -> Tuple[List[Dict[str, str]], bool]:
+    """把服务端模型条目归一化为 ``[{id, label}]``：去重、稳定排序、截断到 ``limit``。
+
+    * ``id`` 取 ``id`` / ``model`` / ``name``；
+    * ``label`` 取 ``display_name`` / ``name`` / ``id``；
+    * 任一条目带数值 ``created`` 时按 created 倒序（同值保持服务端顺序），否则保持服务端顺序；
+    * 返回 ``(models, truncated)``，``truncated=True`` 表示服务端条目超过 ``limit``。
+    """
+    entries: List[Dict[str, Any]] = []
+    seen: set = set()
+    for item in raw:
+        created: Optional[float] = None
+        if isinstance(item, str):
+            model_id = item.strip()
+            label = model_id
+        elif isinstance(item, dict):
+            model_id = str(item.get("id") or item.get("model") or item.get("name") or "").strip()
+            label = str(item.get("display_name") or item.get("name") or model_id).strip()
+            created_value = item.get("created")
+            if isinstance(created_value, (int, float)) and not isinstance(created_value, bool):
+                created = float(created_value)
+        else:
+            continue
+        if not model_id or model_id in seen:
+            continue
+        seen.add(model_id)
+        entries.append({"id": model_id, "label": label or model_id, "created": created})
+    if any(entry["created"] is not None for entry in entries):
+        entries.sort(key=lambda entry: -(entry["created"] or 0.0))
+    truncated = len(entries) > max(1, int(limit))
+    models = [{"id": entry["id"], "label": entry["label"]} for entry in entries[: max(1, int(limit))]]
+    return models, truncated
 
 
 def _now_ts() -> int:
@@ -890,6 +969,204 @@ class LLMService:
         except Exception:  # noqa: BLE001 - 记录测试结果失败不影响测试本身
             log.warning("记录模型 API 测试结果失败：provider_id=%s", provider_id)
 
+    # ---- 设置页弹窗：未保存凭据的探测 / 模型列表 ------------------------
+    @staticmethod
+    def _error_payload(exc: LLMError, *, code: Optional[str] = None) -> Dict[str, Any]:
+        """统一错误结构：``LLMError.to_dict()`` + ``status``（前端按 ``error.status`` 判断 401）。"""
+        payload = exc.to_dict()
+        if code:
+            payload["code"] = code
+        payload["status"] = exc.status_code
+        return payload
+
+    @staticmethod
+    def _classify_http_code(exc: LLMError, *, not_found_code: Optional[str] = None) -> Optional[str]:
+        """把底层 LLMError 归一到设置页使用的短错误码（None = 保持原错误码）。"""
+        status = exc.status_code
+        if status in (401, 403):
+            return CODE_INVALID_KEY
+        if not_found_code and status in (404, 405):
+            return not_found_code
+        if exc.code in (CODE_TIMEOUT, CODE_NETWORK):
+            return CODE_NETWORK_SHORT
+        return None
+
+    def _resolve_request_credentials(
+        self,
+        data: Any,
+        *,
+        require_model: bool,
+    ) -> Dict[str, Any]:
+        """请求体 + 已保存 provider → 一套调用凭据（probe / models 共用）。
+
+        优先级：请求体字段 > 已保存 provider 字段 > 该 kind 的官方默认值；
+        失败抛 :class:`LLMError`（调用方转成 HTTP 200 的结构化结果）。
+        """
+        if not isinstance(data, dict):
+            raise LLMError("请求体必须是 JSON 对象", code=CODE_INVALID_CONFIG, status_code=400)
+        kind = self._normalize_kind(data.get("kind"))
+        provider_id = _text(data.get("provider_id"), 64)
+        provider: Optional[Dict[str, Any]] = None
+        if provider_id:
+            provider = self.get_provider(provider_id, masked=False)
+        api_key = _text(data.get("api_key"), 4000) or str((provider or {}).get("api_key") or "")
+        if not api_key:
+            raise LLMError(
+                "未提供 API Key：请填写密钥，或选择一个已保存的模型 API 配置",
+                code=CODE_MISSING_KEY,
+                status_code=400,
+            )
+        base_url = str(data.get("base_url") or "").strip() or str(
+            (provider or {}).get("base_url") or ""
+        ).strip()
+        base_url = base_url or DEFAULT_BASE_URLS.get(kind, "")
+        if not base_url:
+            raise LLMError(
+                "base_url 不能为空（例如 https://api.openai.com 或 http://127.0.0.1:11434/v1）",
+                code=CODE_MISSING_BASE_URL,
+                status_code=400,
+            )
+        base_url = _ensure_http_url(base_url)
+        model = str(data.get("model") or "").strip() or str(
+            (provider or {}).get("model") or ""
+        ).strip()
+        if require_model:
+            model = model or DEFAULT_MODELS.get(kind, "")
+            if not model:
+                raise LLMError(
+                    "model 不能为空（例如 gpt-4o-mini / deepseek-chat / claude-3-5-sonnet-latest）",
+                    code=CODE_INVALID_CONFIG,
+                    status_code=400,
+                )
+        return {
+            "provider_id": provider_id,
+            "kind": kind,
+            "base_url": base_url,
+            "model": model,
+            "api_key": api_key,
+        }
+
+    def probe(self, data: Any) -> Dict[str, Any]:
+        """用请求里的凭据做一次 ≤16 token 的 ping（不落库、不写 last_test_*）。
+
+        返回 ``{ok, latency_ms, reply, model_used, error}``；**永不抛异常**（配置错误也返回
+        HTTP 200 结构化结果），失败时 ``latency_ms=None``。
+        """
+        raw = data if isinstance(data, dict) else {}
+        model_used = str(raw.get("model") or "").strip() or DEFAULT_MODELS.get(
+            str(raw.get("kind") or "").strip().lower(), ""
+        )
+        try:
+            creds = self._resolve_request_credentials(raw, require_model=True)
+            model_used = creds["model"]
+            started = time.monotonic()
+            reply = self.chat(
+                creds,
+                [
+                    {"role": "system", "content": "你是连接测试助手。用户说 ping 时只回复 pong。"},
+                    {"role": "user", "content": "ping"},
+                ],
+                max_tokens=16,
+                temperature=0.0,
+                timeout=TEST_TIMEOUT,
+            )
+            return {
+                "ok": True,
+                "latency_ms": int((time.monotonic() - started) * 1000),
+                "reply": _text(reply, 200),
+                "model_used": model_used,
+                "error": None,
+            }
+        except LLMError as exc:
+            log.info(
+                "模型 API 探测失败：provider_id=%s kind=%s code=%s status=%s",
+                _text(raw.get("provider_id"), 64),
+                _text(raw.get("kind"), 40),
+                exc.code,
+                exc.status_code,
+            )
+            return {
+                "ok": False,
+                "latency_ms": None,
+                "reply": "",
+                "model_used": model_used,
+                "error": self._error_payload(exc, code=self._classify_http_code(exc)),
+            }
+        except Exception as exc:  # noqa: BLE001 - 探测接口永不 500
+            return {
+                "ok": False,
+                "latency_ms": None,
+                "reply": "",
+                "model_used": model_used,
+                "error": {
+                    "code": CODE_NETWORK_SHORT,
+                    "message": f"{type(exc).__name__}: {exc}"[:300],
+                    "status": None,
+                },
+            }
+
+    def list_models(self, data: Any) -> Dict[str, Any]:
+        """拉取 ``{base}/v1/models`` 并归一化（不落库、不写日志密钥）。
+
+        返回 ``{ok, models:[{id,label}], count, truncated, error}``；**永不抛异常**。
+        """
+        try:
+            raw = data if isinstance(data, dict) else {}
+            creds = self._resolve_request_credentials(raw, require_model=False)
+            url = models_url(creds["base_url"])
+            body = self._request_json(
+                "GET",
+                url,
+                self._request_headers(creds, creds["kind"]),
+                None,
+                MODELS_TIMEOUT,
+                provider=creds,
+                kind=creds["kind"],
+            )
+            models, truncated = normalize_models(_models_items(body))
+            log.info(
+                "模型列表拉取完成：kind=%s host=%s count=%s truncated=%s",
+                creds["kind"],
+                mask_base_url(url),
+                len(models),
+                truncated,
+            )
+            return {
+                "ok": True,
+                "models": models,
+                "count": len(models),
+                "truncated": truncated,
+                "error": None,
+            }
+        except LLMError as exc:
+            code = self._classify_http_code(exc, not_found_code=CODE_NO_MODELS_ENDPOINT) or exc.code
+            log.info(
+                "模型列表拉取失败：kind=%s host=%s code=%s status=%s",
+                _text(raw.get("kind"), 40),
+                mask_base_url(str(raw.get("base_url") or "")),
+                code,
+                exc.status_code,
+            )
+            return {
+                "ok": False,
+                "models": [],
+                "count": 0,
+                "truncated": False,
+                "error": self._error_payload(exc, code=code),
+            }
+        except Exception as exc:  # noqa: BLE001 - 模型列表接口永不 500
+            return {
+                "ok": False,
+                "models": [],
+                "count": 0,
+                "truncated": False,
+                "error": {
+                    "code": CODE_NETWORK_SHORT,
+                    "message": f"{type(exc).__name__}: {exc}"[:300],
+                    "status": None,
+                },
+            }
+
     # ---- 统一对话 ------------------------------------------------------
     def chat(
         self,
@@ -954,6 +1231,33 @@ class LLMService:
         provider: Dict[str, Any],
         kind: str,
     ) -> Dict[str, Any]:
+        body = self._request_json(
+            "POST", url, headers, payload, timeout, provider=provider, kind=kind
+        )
+        if not isinstance(body, dict):
+            log.warning(
+                "模型 API 响应解析失败：provider_id=%s kind=%s",
+                str(provider.get("provider_id") or ""),
+                kind,
+            )
+            raise LLMError(
+                "模型 API 响应不是合法 JSON 对象，请检查 base_url 是否正确",
+                code=CODE_PARSE,
+            )
+        return body
+
+    def _request_json(
+        self,
+        method: str,
+        url: str,
+        headers: Dict[str, str],
+        payload: Optional[Dict[str, Any]],
+        timeout: float,
+        *,
+        provider: Dict[str, Any],
+        kind: str,
+    ) -> Any:
+        """发一次 HTTP 请求并返回 JSON（dict / list 均可）；失败统一转 :class:`LLMError`。"""
         if httpx is None:  # pragma: no cover - venv 一定有
             raise LLMError("httpx 未安装，无法调用模型 API", code=CODE_NETWORK)
         provider_id = str(provider.get("provider_id") or "")
@@ -963,7 +1267,10 @@ class LLMService:
             with httpx.Client(
                 timeout=httpx.Timeout(timeout, connect=min(CONNECT_TIMEOUT, timeout))
             ) as client:
-                response = client.post(url, headers=headers, json=payload)
+                if method.upper() == "GET":
+                    response = client.get(url, headers=headers)
+                else:
+                    response = client.post(url, headers=headers, json=payload)
         except httpx.TimeoutException as exc:
             log.warning(
                 "模型 API 超时：provider_id=%s kind=%s host=%s timeout=%ss",
@@ -1003,7 +1310,7 @@ class LLMService:
         except Exception:  # noqa: BLE001 - 非 JSON 响应（网关错误页等）
             body = None
         if 200 <= status < 300:
-            if not isinstance(body, dict):
+            if body is None:
                 log.warning(
                     "模型 API 响应解析失败：provider_id=%s status=%s latency_ms=%s",
                     provider_id,
@@ -1019,7 +1326,7 @@ class LLMService:
                 "模型 API 调用完成：provider_id=%s kind=%s model=%s status=%s latency_ms=%s",
                 provider_id,
                 kind,
-                str(payload.get("model") or ""),
+                str((payload or {}).get("model") or ""),
                 status,
                 latency_ms,
             )
