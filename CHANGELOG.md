@@ -2,23 +2,55 @@
 
 本项目自开源基线 0.1.0 起按版本记录变更。
 
-## 0.7.1（待发布）
+## 0.7.1 · 2026-12-01（并行采集修复 · 报告关键词可自定义 · 一键更新）
 
-**修复：平台并行时「table xxx already exists」导致整轮采集失败**
-- 现象：0.7.0 开启平台并行后，首轮采集有多平台同时失败，日志形如
-  `===== [抖音] 结束：failed OperationalError: (sqlite3.OperationalError) table bilibili_video already exists`——
-  报错的表名和平台对不上。
-- 原因：每个 engine 子进程启动时都会调用上游 `database.db.init_db()`，而它内部是一次
-  `Base.metadata.create_all`（先反射再建表，且一次建**所有平台**的表）。并行时多个进程同时反射到
-  「表不存在」，其中一个建表成功，其余撞上 `already exists`，事务中断导致后续表也可能没建出来。
-  串行采集时进程先后执行，从不触发。
-- 修复：新增 `app/engine/db_init.py`，以数据库文件为界加**跨进程文件锁**（`<db>.init.lock`，
-  进程崩溃由内核自动释放），建表串行化；即使锁降级也有**幂等重试**（重新反射、跳过已存在表、补齐剩余表）。
-  只有在 `crawl` 模式建表，`login`/`test` 模式不受影响。
-- 顺带：建表成功后一次性把 sqlite 调到 `journal_mode=WAL` + `synchronous=NORMAL`，
-  多进程并发写时显著减少 `database is locked`。
-- 新增单测 `tests/python/test_db_init.py`（14 项，仅标准库）：锁互斥、4 协程串行建表、
-  4 进程并发建表、`already exists` 重试、错误分类。引擎自测 217 项、全链路自测 207 项仍全绿。
+**修复**
+- **平台并行时「table xxx already exists」导致整轮采集失败**：每个 engine 子进程都会调用上游
+  `database.db.init_db()`，它内部是一次 `Base.metadata.create_all`（先反射再建表，且一次建所有平台的表）。
+  并行时多个进程同时反射到「表不存在」，一个建表成功、其余撞 `already exists`，事务中断后还可能漏建表。
+  串行时代进程先后执行，从不触发。
+  修复：新增 `app/engine/db_init.py`，以数据库文件为界加**跨进程文件锁**（`<db>.init.lock`，进程崩溃由内核
+  释放）+ **幂等重试**（重新反射、跳过已存在表、补齐剩余表）；建表成功后一次性把 sqlite 调到
+  `journal_mode=WAL` + `synchronous=NORMAL`，减少并发写时的 `database is locked`。
+  新增 `tests/python/test_db_init.py`（14 项，仅标准库，含 4 进程真实并发建表）。
+- **报告「没有匹配数据」**：窗口内 22 条内容被关键词整串匹配全部滤掉——正文写的是「外企德科」，关键词是
+  「德科外企」。文本相关度改为**语序容忍**（3 字及以上：全部字符出现 + 至少一个相邻双字片段出现），
+  2 字词不做乱序匹配，同字散落（德国/科技/外贸/企业）不算命中。
+  无数据文案也改为摊开过滤计数：「发布时间不在窗口内 31 条 · 关键词不相关 22 条」，并按占比给建议。
+- **`--no-sidecar` 调试模式不再空转重试**：以前引导页每 3 秒重试、显示「已尝试 20 次」，调试模式下 sidecar
+  永远不会起来。现在标题改为「界面调试模式（已跳过本地服务）」，重试行显示「不自动重试」，定时器清零，
+  「重新连接」换成「复制启动命令」。
+- **安装包完整性校验**：`app:runUpdateInstaller` 只运行「≥10 MB 且首两字节为 MZ」的文件，
+  避免 0 字节/损坏的安装包触发 Windows「此应用无法在你的电脑上运行」。
+
+**报告关键词**
+- 关键词支持**自定义输入**（回车添加、可删除 chip、去重、≤32 字、最多 10 个），不再只能从已采集词里选。
+- 新增**匹配强度**：自动（推荐）/ 严格 / 宽松。`auto` 在严格命中 0 条时自动按相邻双字片段放宽，
+  并在报告 warnings 里写明「已自动放宽为片段匹配（德科/外企），命中 N 条」；
+  `quality.keyword_match` 记录 `{mode_used, relaxed, fragments, strict_hits, loose_hits}`。
+  实测同一份数据：严格 6 条 / 宽松 17 条。
+
+**模型 API**
+- 「模型名称」支持**拉取服务端列表**并点选：`POST /api/llm/providers/models`（`/v1/models` 路径归一、
+  去重、500 条上限、Anthropic 头、`{data}/{models}/纯数组` 三种返回体兼容）。浮层带搜索、↑↓/Enter、
+  限高滚动（640 个模型也不撑破弹窗），失败提示「该服务不提供模型列表，请手动填写」。
+- 新增**测试连接**：`POST /api/llm/providers/probe` 用当前表单值（未保存也可）做一次 ≤16 token 探测，
+  错误码 `INVALID_KEY / MISSING_KEY / MISSING_BASE_URL / NO_MODELS_ENDPOINT / NETWORK` 给中文说明。
+- 报告中心「未连接模型 API」提示新增**「前往配置」**，直接跳到设置并打开新增 provider 弹窗。
+
+**一键更新**
+- 新增**自动检查更新**：启动 10 秒后静默检查（每天一次），只在「设置 → 关于」提示，不弹窗打扰；
+  支持「跳过此版本」与开关（状态存 `userData/update-state.json`）。
+- 「立即更新并重启」：下载 → **静默安装**（`Setup.exe /S`，先停 sidecar）→ 应用退出 → 安装器拉起新版本；
+  不需要再点安装向导的下一步。
+- 新增 `OPINIONLENS_UPDATE_DRY_RUN=1`（只拼参数不安装）与 `--e2e-hidden`（测试窗口永不显示）。
+
+**CI 与工程**
+- 新增 `.github/workflows/release.yml`：push tag `v*` → Windows 构建（setup-uv / npm ci / 固定 commit 的
+  MediaCrawler / staging + prune / NSIS）→ **版本一致性校验**（tag vs package.json / lock / version.py）→
+  自动发布 Release（正文取 CHANGELOG 对应小节 + 大小 / SHA256 / 升级说明）。
+- `build_installer.ps1` 增 `-CI`（写 `build-summary.json` 并打印 `##BUILD_SUMMARY##`）。
+- e2e：新增断言「调试模式不自动重试」；`run_e2e.ps1` 默认 `--e2e-hidden`，测试不再抢用户屏幕。
 
 ## 0.7.0 · 2026-11-15（平台并行采集 · 采集高级参数 · 冷启动提速）
 
