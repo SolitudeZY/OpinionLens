@@ -1101,44 +1101,74 @@ async function fetchLatestRelease() {
 }
 
 /** 流式下载到本地文件，返回 {path,size}。进度通过 onProgress(received,total) 回报。 */
-function downloadToFile(url, destPath, onProgress, timeoutMs = UPDATE_DOWNLOAD_TIMEOUT_MS) {
+/**
+ * 下载参数（2026-12-02 真机修复）：
+ *   - 断点续传：写到 `<dest>.part`，已存在则用 `Range: bytes=N-` 续传，进度从 N 起算（不再「下载完又跳回 0」）；
+ *   - 空闲超时：只在「这么久没有收到任何数据」时判失败，而不是给整次下载设 60s 总超时
+ *     （169 MB 在慢网下必然超过 60s，旧实现直接掐断再回退，用户看到的就是「速度突然变慢 + 进度归零」）；
+ *   - 总上限 30 分钟，兜住彻底卡死的连接。
+ */
+const UPDATE_IDLE_TIMEOUT_MS = 45_000;
+const UPDATE_ABSOLUTE_TIMEOUT_MS = 30 * 60_000;
+
+/** Node https 实现（回退用）：支持 Range 续传 + 空闲超时。 */
+function downloadToFile(url, destPath, onProgress, opts = {}) {
+  const idleMs = Number(opts.idleTimeoutMs || UPDATE_IDLE_TIMEOUT_MS);
+  const rangeFrom = Math.max(0, Number(opts.rangeFrom || 0));
+  const append = !!opts.append;
   return new Promise((resolve, reject) => {
-    const req = https.get(url, { headers: { 'User-Agent': userAgent() } }, (res) => {
+    const headers = { 'User-Agent': userAgent() };
+    if (rangeFrom > 0) headers.Range = `bytes=${rangeFrom}-`;
+    const started = Date.now();
+    let settled = false;
+    const finish = (fn, arg) => { if (!settled) { settled = true; fn(arg); } };
+
+    const req = https.get(url, { headers }, (res) => {
       const status = res.statusCode || 0;
       if (status >= 300 && status < 400 && res.headers.location) {
         res.resume();
-        downloadToFile(new URL(res.headers.location, url).toString(), destPath, onProgress, timeoutMs).then(resolve, reject);
+        downloadToFile(new URL(res.headers.location, url).toString(), destPath, onProgress, opts)
+          .then((r) => finish(resolve, r), (e) => finish(reject, e));
         return;
       }
-      if (status !== 200) {
+      if (status !== 200 && status !== 206) {
         res.resume();
-        reject(new Error(`HTTP ${status}`));
+        finish(reject, new Error(`HTTP ${status}`));
         return;
       }
-      const total = Number(res.headers['content-length'] || 0);
+      const len = Number(res.headers['content-length'] || 0);
+      const total = status === 206 ? len + rangeFrom : len;
       let received = 0;
-      const out = fs.createWriteStream(destPath);
+      const out = fs.createWriteStream(destPath, { flags: append ? 'a' : 'w' });
       res.on('data', (chunk) => {
         received += chunk.length;
-        try { onProgress(received, total); } catch (_) { /* 进度回调失败不影响下载 */ }
+        if (Date.now() - started > UPDATE_ABSOLUTE_TIMEOUT_MS) {
+          req.destroy(new Error('下载超时（30 分钟未完成）'));
+          return;
+        }
+        try { onProgress(rangeFrom + received, total); } catch (_) { /* 进度回调失败不影响下载 */ }
       });
-      res.on('error', reject);
-      out.on('error', reject);
-      out.on('finish', () => out.close(() => resolve({ path: destPath, size: received, total })));
+      res.on('error', (error) => finish(reject, error));
+      out.on('error', (error) => finish(reject, error));
+      out.on('finish', () => out.close(() => finish(resolve, { size: rangeFrom + received, total })));
       res.pipe(out);
     });
-    req.setTimeout(timeoutMs, () => req.destroy(new Error(`下载超时（${timeoutMs}ms）`)));
-    req.on('error', reject);
+    req.setTimeout(idleMs, () => req.destroy(new Error(`下载卡住（${Math.round(idleMs / 1000)}s 无数据）`)));
+    req.on('error', (error) => finish(reject, error));
   });
 }
 
 /**
- * 用 Chromium 网络栈下载（HTTP/2、系统代理、TLS 会话与连接复用 —— 和浏览器同一套链路）。
+ * Chromium 网络栈下载（HTTP/2、系统代理、连接复用 —— 和浏览器同一套链路）。
  * - redirect: 'manual'，每一跳都校验 host（isAllowedDownloadUrl），越界直接 abort；
- * - 进度用 content-length 计算；写文件仍是 fs.createWriteStream；
- * - 完成后校验实际字节数与 content-length 一致，不一致视为失败（由调用方回退 https 实现）。
+ * - 支持 Range 续传（append 写 `<dest>.part`）；
+ * - 空闲超时 + 30 分钟总上限；
+ * - 完成后由调用方校验总大小并 rename。
  */
-function downloadToFileNet(url, destPath, onProgress, timeoutMs = UPDATE_DOWNLOAD_TIMEOUT_MS) {
+function downloadToFileNet(url, destPath, onProgress, opts = {}) {
+  const idleMs = Number(opts.idleTimeoutMs || UPDATE_IDLE_TIMEOUT_MS);
+  const rangeFrom = Math.max(0, Number(opts.rangeFrom || 0));
+  const append = !!opts.append;
   return new Promise((resolve, reject) => {
     if (!net || typeof net.request !== 'function') {
       reject(new Error('Electron net 不可用'));
@@ -1149,12 +1179,18 @@ function downloadToFileNet(url, destPath, onProgress, timeoutMs = UPDATE_DOWNLOA
     let expected = 0;
     let out = null;
     let request = null;
-    const timer = setTimeout(() => fail(new Error(`下载超时（${timeoutMs}ms）`)), timeoutMs);
+    let idleTimer = null;
+    const startedAt = Date.now();
 
+    function clearIdle() { if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; } }
+    function armIdle() {
+      clearIdle();
+      idleTimer = setTimeout(() => fail(new Error(`下载卡住（${Math.round(idleMs / 1000)}s 无数据）`)), idleMs);
+    }
     function fail(error) {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      clearIdle();
       try { if (out) out.destroy(); } catch (_) { /* ignore */ }
       try { if (request) request.abort(); } catch (_) { /* ignore */ }
       reject(error);
@@ -1162,21 +1198,24 @@ function downloadToFileNet(url, destPath, onProgress, timeoutMs = UPDATE_DOWNLOA
     function done() {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
-      if (expected > 0 && received !== expected) {
-        try { fs.rmSync(destPath, { force: true }); } catch (_) { /* ignore */ }
-        reject(new Error(`下载不完整（${received}/${expected} 字节）`));
+      clearIdle();
+      const size = rangeFrom + received;
+      if (expected > 0 && size !== expected) {
+        reject(new Error(`下载不完整（${size}/${expected} 字节）`));
         return;
       }
-      resolve({ path: destPath, size: received, total: expected });
+      resolve({ size, total: expected || size });
     }
 
+    const headers = { 'User-Agent': userAgent() };
+    if (rangeFrom > 0) headers.Range = `bytes=${rangeFrom}-`;
     try {
-      request = net.request({ url, redirect: 'manual', headers: { 'User-Agent': userAgent() } });
+      request = net.request({ url, redirect: 'manual', headers });
     } catch (error) {
       fail(error);
       return;
     }
+    armIdle();
 
     request.on('redirect', (_statusCode, _method, redirectUrl) => {
       if (!isAllowedDownloadUrl(redirectUrl)) {
@@ -1184,25 +1223,42 @@ function downloadToFileNet(url, destPath, onProgress, timeoutMs = UPDATE_DOWNLOA
         fail(new Error('下载被重定向到不允许的域名'));
         return;
       }
+      armIdle();
       request.followRedirect();
     });
 
     request.on('response', (res) => {
       if (settled) return;
       const status = res.statusCode || 0;
-      if (status < 200 || status >= 300) {
+      if (status !== 200 && status !== 206) {
         fail(new Error(`HTTP ${status}`));
         return;
       }
-      const rawLen = res.headers && res.headers['content-length'];
-      const lenText = Array.isArray(rawLen) ? rawLen[0] : rawLen;
-      expected = Number(lenText) || 0;
-      out = fs.createWriteStream(destPath);
+      armIdle();
+      const pick = (name) => {
+        const raw = res.headers && res.headers[name];
+        return Array.isArray(raw) ? raw[0] : raw;
+      };
+      const lenText = pick('content-length');
+      const len = Number(lenText) || 0;
+      let totalFromRange = 0;
+      const rangeText = String(pick('content-range') || '');
+      const m = /\/(\d+)\s*$/.exec(rangeText);
+      if (m) totalFromRange = Number(m[1]) || 0;
+      expected = status === 206 ? totalFromRange || (len + rangeFrom) : len;
+
+      out = fs.createWriteStream(destPath, { flags: append ? 'a' : 'w' });
       out.on('error', fail);
       out.on('finish', done);
+
       res.on('data', (chunk) => {
         received += chunk.length;
-        try { onProgress(received, expected); } catch (_) { /* 进度回调失败不影响下载 */ }
+        if (Date.now() - startedAt > UPDATE_ABSOLUTE_TIMEOUT_MS) {
+          fail(new Error('下载超时（30 分钟未完成）'));
+          return;
+        }
+        armIdle();
+        try { onProgress(rangeFrom + received, expected); } catch (_) { /* 进度回调失败不影响下载 */ }
       });
       res.on('error', fail);
       res.on('aborted', () => fail(new Error('下载连接被中止')));
@@ -1396,32 +1452,58 @@ function registerIpc() {
         });
       } catch (_) { /* 窗口已关闭 */ }
     };
+    const partPath = `${destPath}.part`;
+    const isUsableInstaller = (filePath) => {
+      try {
+        const st = fs.statSync(filePath);
+        if (!st.isFile() || st.size < 10 * 1024 * 1024) return false;
+        const head = Buffer.alloc(2);
+        const fd = fs.openSync(filePath, 'r');
+        try { fs.readSync(fd, head, 0, 2, 0); } finally { fs.closeSync(fd); }
+        return head.toString('latin1') === 'MZ';
+      } catch (_) {
+        return false;
+      }
+    };
+    /* 已经下好过就别重下：上一次可能卡在「安装」而不是「下载」，重下 169 MB 纯属浪费（也正是用户看到的「进度归零」） */
+    if (isUsableInstaller(destPath)) {
+      const size = fs.statSync(destPath).size;
+      appendMainLog(`复用已下载的安装包：${destPath}（${(size / 1048576).toFixed(1)} MB）`);
+      try { onProgress(size, size); } catch (_) { /* ignore */ }
+      return { ok: true, path: destPath, size, reused: true };
+    }
     try {
-      /* 优先走 Chromium 网络栈（HTTP/2 + 系统代理 + 连接复用）；失败再回退到 Node https */
+      /* 优先走 Chromium 网络栈（HTTP/2 + 系统代理 + 连接复用）；失败用 https 续传同一份 .part（不再从头开始） */
       let result = null;
       let via = 'net';
+      const resumeFrom = () => {
+        try { return fs.statSync(partPath).size; } catch (_) { return 0; }
+      };
+      const runWith = async (transport) => {
+        const base = resumeFrom();
+        if (base > 0) appendMainLog(`检测到未完成的下载，从 ${(base / 1048576).toFixed(1)} MB 处续传`);
+        const fn = transport === 'net' ? downloadToFileNet : downloadToFile;
+        return fn(url, partPath, onProgress, { rangeFrom: base, append: base > 0 });
+      };
       try {
-        result = await downloadToFileNet(url, destPath, onProgress);
+        result = await runWith('net');
       } catch (netError) {
         via = 'https';
-        appendMainLog(`Chromium 网络栈下载失败（${netError.message}），回退到 https 实现`);
-        try { fs.rmSync(destPath, { force: true }); } catch (_) { /* ignore */ }
-        result = await downloadToFile(url, destPath, onProgress);
+        appendMainLog(`Chromium 网络栈下载失败（${netError.message}），回退到 https 实现（续传）`);
+        result = await runWith('https');
       }
-      // 基础校验：Windows 安装包必须是 PE（MZ 头），防止把错误页保存成 exe
-      const head = Buffer.alloc(2);
-      const fd = fs.openSync(destPath, 'r');
-      try { fs.readSync(fd, head, 0, 2, 0); } finally { fs.closeSync(fd); }
-      if (head.toString('latin1') !== 'MZ') {
-        fs.rmSync(destPath, { force: true });
+      /* .part 校验通过后转正，避免把半截文件当成安装包 */
+      if (!isUsableInstaller(partPath)) {
+        try { fs.rmSync(partPath, { force: true }); } catch (_) { /* ignore */ }
         return { ok: false, error: '下载内容不是有效的 Windows 安装包（可能被网络代理拦截）' };
       }
+      fs.renameSync(partPath, destPath);
       appendMainLog(`更新包下载完成：${destPath}（${(result.size / 1048576).toFixed(1)} MB，via=${via}）`);
       return { ok: true, path: destPath, size: result.size };
     } catch (error) {
-      appendMainLog(`更新包下载失败：${error.message}`);
-      try { fs.rmSync(destPath, { force: true }); } catch (_) { /* ignore */ }
-      return { ok: false, error: `下载失败：${String(error.message || error)}` };
+      /* 保留 .part：下次重试会从断点续传，而不是从 0 开始 */
+      appendMainLog(`更新包下载失败：${error.message}（已保留断点，重试将续传）`);
+      return { ok: false, error: `下载失败：${String(error.message || error)}（重试会从断点继续）` };
     }
   });
 
