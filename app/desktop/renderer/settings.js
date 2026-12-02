@@ -800,6 +800,7 @@
         aboutRowHtml('本地服务版本', sys.version || '—', true) +
         aboutRowHtml('服务地址', info.baseUrl || '—', true) +
         aboutRowHtml('数据目录', dataDir || '—', true) +
+        (info.installDir ? aboutRowHtml('安装位置', info.installDir, true) : '') +
         aboutRowHtml('日志目录', logsDir || '—', true) +
         aboutRowHtml('Electron', info.electronVersion || '—', true) +
         aboutRowHtml('Python', info.python || sys.python || '—', true) +
@@ -807,6 +808,7 @@
       '</div>' +
       '<div class="settings-actions actions-left">' +
         '<button class="btn btn-ghost" data-settings-act="open-data-dir">' + FS.icon('folder') + '打开数据目录</button>' +
+        (info.installDir ? '<button class="btn btn-ghost" data-settings-act="open-install-dir">' + FS.icon('folder') + '打开安装目录</button>' : '') +
         '<button class="btn btn-ghost" data-settings-act="open-logs-dir">' + FS.icon('terminal') + '打开日志目录</button>' +
         '<button class="btn btn-quiet" data-settings-act="copy-diag">' + FS.icon('info') + '复制诊断信息</button>' +
       '</div></div>' +
@@ -2261,6 +2263,16 @@
       }
     });
   }
+  function openInstallDir() {
+    var info = FS.info || {};
+    var dir = String(info.installDir || '');
+    if (!dir) { FS.toast({ tone: 'warn', title: '安装位置未知', text: '开发模式下没有安装目录。' }); return; }
+    if (!hasApi('openPath')) { previewApiToast('当前环境不支持打开目录'); return; }
+    Promise.resolve().then(function () { return window.fsapi.openPath(dir); }).catch(function (err) {
+      FS.toast({ tone: 'error', title: '打开安装目录失败', text: FS.ui.apiErrNote(err) });
+    });
+  }
+
   function openReleasePage() {
     var r = effectiveUpdate();
     var url = String((r && r.releaseUrl) || '').trim();
@@ -2451,6 +2463,7 @@
       case 'refresh-pool': state.pool.loaded = false; loadPool(true); break;
       case 'save-pool': savePoolSettings(); break;
       case 'open-data-dir': openDataDir(); break;
+      case 'open-install-dir': openInstallDir(); break;
       case 'open-logs-dir': openLogsDir(); break;
       case 'copy-diag': copyDiag(); break;
       case 'check-update': checkForUpdate(); break;

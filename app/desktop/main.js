@@ -1282,6 +1282,8 @@ function registerIpc() {
     platform: process.platform,
     arch: process.arch,
     updateRepo: UPDATE_REPO,
+    installDir: IS_PACKAGED ? path.dirname(app.getPath('exe')) : '',
+    isPackaged: IS_PACKAGED,
     sidecar: {
       ok: STATE.sidecar.ok,
       skipped: STATE.sidecar.skipped,
