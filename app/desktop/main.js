@@ -1477,20 +1477,72 @@ function registerIpc() {
       return { ok: true, silent: true, dryRun: true };
     }
 
+    /* 静默安装的两个关键点（2026-12-02 真机踩坑修复）：
+     *   1) 必须带 `/D=<当前安装目录>`：不带的话 NSIS 会装到默认目录（%LOCALAPPDATA%\Programs\OpinionLens），
+     *      自定义安装位置（例如 E:\舆见\OpinionLens）的旧版本永远原地不动 —— 表现为「说有更新、重启还是旧版」。
+     *   2) 必须等**本进程退出之后**再跑安装包：NSIS 的 customCheckAppRunning 在静默模式发现应用仍在运行会直接中止
+     *      （无界面、无提示），表现为「应用自己关了、安装没发生」。这里用一个 detached 的 PowerShell 看护进程：
+     *      等我们的 PID 消失 → 再 /S 安装 → 把安装器输出写进日志。
+     */
+    if (!app.isPackaged) {
+      return { ok: false, error: '开发模式不支持静默安装（请用安装版验证更新流程）' };
+    }
+    const installDir = path.dirname(app.getPath('exe'));
+    const updateTmpDir = path.dirname(abs);
+    const installLog = path.join(updateTmpDir, 'install.log');
+    const watcherPath = path.join(updateTmpDir, 'install-watcher.ps1');
+    const psQuote = (value) => "'" + String(value).replace(/'/g, "''") + "'";
+    /* 看护脚本写成独立 .ps1 再 -File 执行：
+     *   - 不用 -Command 传一长串，省掉引号/转义地狱；
+     *   - **必须以 UTF-8 BOM 写入**：Windows PowerShell 5.1 无 BOM 时按 ANSI 读脚本，中文路径会乱码导致解析失败；
+     *   - 脚本正文只用 ASCII，中文只出现在传入的路径变量里（路径本身是参数，不受编码影响）。
+     */
+    const watcherScript = [
+      "$ErrorActionPreference = 'Continue'",
+      `$log = ${psQuote(installLog)}`,
+      'function Log([string]$m) { try { Add-Content -LiteralPath $log -Value ("[{0}] {1}" -f (Get-Date -Format "HH:mm:ss"), $m) -Encoding UTF8 } catch {} }',
+      `Log ("watcher start, waiting for pid=${process.pid}")`,
+      `Wait-Process -Id ${process.pid} -ErrorAction SilentlyContinue`,
+      'Start-Sleep -Milliseconds 900',
+      'Log "app exited, starting silent install"',
+      `$exe = ${psQuote(abs)}`,
+      `$dir = ${psQuote(installDir)}`,
+      'try {',
+      '  $p = Start-Process -FilePath $exe -ArgumentList @("/S", "/D=$dir") -WindowStyle Hidden -PassThru -Wait',
+      '  Log ("installer exit code: " + $p.ExitCode)',
+      '} catch { Log ("install failed: " + $_.Exception.Message) }',
+      'Start-Sleep -Seconds 3',
+      'if (-not (Get-Process -Name OpinionLens -ErrorAction SilentlyContinue)) {',
+      '  try { Start-Process -FilePath (Join-Path $dir "OpinionLens.exe") -WindowStyle Normal; Log "relaunched app" } catch { Log ("relaunch failed: " + $_.Exception.Message) }',
+      '} else { Log "app already running (started by installer)" }',
+      'Log "watcher done"',
+      '',
+    ].join("\r\n");
+    try {
+      fs.mkdirSync(updateTmpDir, { recursive: true });
+      fs.writeFileSync(watcherPath, '\ufeff' + watcherScript, 'utf8');   // BOM：让 PowerShell 5.1 按 UTF-8 解析
+      appendMainLog(`静默安装看护脚本已写入：${watcherPath}`);
+    } catch (error) {
+      appendMainLog(`写入看护脚本失败：${error.message}`);
+      return { ok: false, error: `写入看护脚本失败：${error.message}` };
+    }
     let spawnError = null;
     try {
-      const child = spawn(abs, ['/S'], { detached: true, stdio: 'ignore', windowsHide: false });
+      const child = spawn('powershell.exe', [
+        '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', watcherPath,
+      ], { detached: true, stdio: 'ignore', windowsHide: true });
       child.on('error', (error) => {
         spawnError = error;
-        appendMainLog(`静默安装 spawn 出错：${error.message}`);
+        appendMainLog(`静默安装看护进程 spawn 出错：${error.message}`);
       });
       child.unref();
-      /* 给 ENOENT / 权限错误一点时间冒出来，避免「没装成却先退出了应用」 */
       await new Promise((resolve) => setTimeout(resolve, 250));
       if (spawnError) return { ok: false, error: `启动静默安装失败：${spawnError.message}` };
-      appendMainLog(`静默安装已启动：${path.basename(abs)} /S（per-user，无需管理员；安装完成后由安装包自动拉起新版本）`);
-      /* NSIS runAfterFinish 会在装完后拉起新版本，所以这里直接退出，不要自己 relaunch（否则起两个实例打架） */
-      setTimeout(() => { app.quit(); }, 300);
+      appendMainLog(
+        `静默安装已排队：${path.basename(abs)} /S /D=${installDir}（应用退出后由看护进程执行；日志 ${installLog}）`
+      );
+      /* NSIS runAfterFinish 会在装完后拉起新版本，这里尽快退出，把安装目录让出来 */
+      setTimeout(() => { app.quit(); }, 400);
       return { ok: true, silent: true };
     } catch (error) {
       appendMainLog(`静默安装失败：${error.message}`);
