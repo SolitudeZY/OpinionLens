@@ -709,6 +709,38 @@ svg { display: block; }
 .adv-item.adv-check .adv-hint { flex-basis: 100%; margin-left: 20px; margin-top: -4px; }
 .adv-item.adv-check input { accent-color: var(--accent); width: 14px; height: 14px; margin: 0; }
 .adv-foot { display: flex; justify-content: flex-end; }
+
+/* 采集任务 · 采集量（表单里的独立可见区块：档位 chips + 自定义字段 + 预估提示） */
+.vol-field { gap: 7px; }
+.vol-presets { display: grid; grid-template-columns: repeat(auto-fit, minmax(118px, 1fr)); gap: 6px; }
+.vol-chip {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 2px;
+  min-width: 0; padding: 6px 10px 7px;
+  border: 1px solid var(--line-strong); border-radius: var(--r-md);
+  background: var(--surface); cursor: pointer; text-align: left;
+  transition: border-color .13s ease, background .13s ease, color .13s ease;
+}
+.vol-chip:hover { border-color: var(--ink-4); }
+.vol-chip .vol-chip-name { font-size: 12.5px; font-weight: 600; color: var(--ink-1); line-height: 1.3; }
+.vol-chip .vol-chip-meta { font-size: 11px; color: var(--ink-3); line-height: 1.35; overflow-wrap: anywhere; }
+.vol-chip.is-on { border-color: var(--accent-line); background: var(--accent-soft); }
+.vol-chip.is-on .vol-chip-name { color: var(--accent-strong); }
+.vol-chip.is-on .vol-chip-meta { color: var(--accent-strong); opacity: .82; }
+.vol-chip:focus-visible { outline: none; box-shadow: var(--ring); }
+.vol-custom { padding: 9px 11px 10px; border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--surface-2); }
+.vol-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 9px 12px; align-items: start; }
+.vol-item { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.vol-item .vol-label { font-size: 12px; color: var(--ink-1); }
+.vol-item .vol-unit { font-size: 11px; color: var(--ink-4); line-height: 1.35; }
+.vol-item.vol-check { flex-direction: row; flex-wrap: wrap; align-items: center; gap: 6px; align-self: end; min-height: 30px; }
+.vol-item.vol-check .vol-unit { flex-basis: 100%; margin-left: 20px; margin-top: -4px; }
+.vol-item.vol-check input { accent-color: var(--accent); width: 14px; height: 14px; margin: 0; }
+.vol-field #vol-estimate { color: var(--ink-2); }
+.vol-field #vol-estimate.is-warn, .vol-field #vol-estimate-cost.is-warn { color: var(--warn); }
+@media (max-width: 1080px) {
+  .vol-presets { grid-template-columns: repeat(auto-fit, minmax(96px, 1fr)); }
+  .vol-grid { grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); }
+}
 .task-form .form { gap: 13px; }
 .form-actions { display: flex; align-items: center; gap: 8px; margin-top: 2px; }
 .form-actions .hint { font-size: 11px; color: var(--ink-3); }
@@ -1032,6 +1064,39 @@ svg { display: block; }
 .report-file-row code { font-family: var(--font-mono); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .report-file-row.is-warn { color: var(--warn); background: var(--warn-soft); border-color: var(--warn-line); }
 .report-html-actions { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+
+/* ---------- 报告分享（只读链接） ---------- */
+.share-list { display: flex; flex-direction: column; gap: 8px; }
+.share-row { display: flex; align-items: center; gap: 10px; padding: 9px 11px; border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--surface-2); }
+.share-row-main { display: flex; flex-direction: column; gap: 3px; min-width: 0; flex: 1; }
+.share-url { font-family: var(--font-mono); font-size: 11.5px; color: var(--ink-2); overflow-wrap: anywhere; }
+.share-row-meta { font-size: 11px; color: var(--ink-4); display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.share-row-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+
+/* ---------- Word 导出样式 ---------- */
+.docx-group-title { font-size: 11.5px; font-weight: 600; color: var(--ink-3); margin: 4px 0 -2px; }
+.docx-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(148px, 1fr)); gap: 9px 12px; }
+.docx-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; font-size: 12px; color: var(--ink-2); }
+.docx-field .docx-label { font-size: 11.5px; color: var(--ink-3); }
+.docx-field .docx-num { display: flex; align-items: center; gap: 5px; }
+.docx-field .docx-num .input { width: 100%; }
+.docx-field .docx-unit { font-size: 11px; color: var(--ink-4); flex-shrink: 0; }
+.docx-field .docx-color { display: flex; align-items: center; gap: 7px; }
+.docx-field .docx-color input[type="color"] { width: 34px; height: 26px; padding: 0; border: 1px solid var(--line-strong); border-radius: 6px; background: none; cursor: pointer; }
+.docx-field .docx-color code { font-family: var(--font-mono); font-size: 11px; color: var(--ink-3); }
+.docx-field.docx-check { flex-direction: row; align-items: center; gap: 7px; align-self: end; min-height: 30px; }
+.docx-field.docx-check input { accent-color: var(--accent); width: 14px; height: 14px; margin: 0; }
+
+/* ---------- 定时采集 ---------- */
+.schedule-card .schedule-line { font-size: 12.5px; color: var(--ink-2); line-height: 1.7; }
+.schedule-card .schedule-meta { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-top: 7px; font-size: 11.5px; color: var(--ink-4); }
+.schedule-card .schedule-meta .link-quiet { font-size: 11.5px; }
+.sched-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 9px 12px; align-items: start; }
+.sched-days { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+.sched-day { padding: 5px 9px; font-size: 11.5px; color: var(--ink-2); background: var(--surface); border: 1px solid var(--line-strong); border-radius: var(--r-sm); cursor: pointer; transition: border-color .13s ease, background .13s ease, color .13s ease; }
+.sched-day:hover { border-color: var(--ink-4); }
+.sched-day.is-on { border-color: var(--accent-line); background: var(--accent-soft); color: var(--accent-strong); font-weight: 600; }
+.sched-day:focus-visible { outline: none; box-shadow: var(--ring); }
 
 .report-progress-card { margin: 14px 18px 18px; padding: 16px; border: 1px solid var(--accent-line); border-radius: var(--r-md); background: var(--accent-soft); }
 .report-progress-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }

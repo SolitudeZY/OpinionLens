@@ -32,6 +32,7 @@ import logging
 import os
 import queue
 import re
+import secrets
 import sqlite3
 import threading
 import time
@@ -40,6 +41,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from urllib.parse import urlsplit
 
 from typing_utils import as_dict
 
@@ -54,8 +56,34 @@ from llm_client import (
     normalize_report_title,
 )
 from local_report import LOCAL_NARRATIVE_GENERATED_BY, render_local_report
-
+import sentiment_local
 log = logging.getLogger("sidecar.reports")
+
+# 情感分析引擎：auto（有模型用模型，没有就本地词典）/ local（永远本地词典，零成本）/ llm（强制模型）
+SENTIMENT_ENGINE_SETTING = "report.sentiment_engine"
+SENTIMENT_ENGINE_DEFAULT = "auto"
+SENTIMENT_ENGINES: Tuple[str, ...] = ("auto", "local", "llm")
+SENTIMENT_ENGINE_LABELS: Dict[str, str] = {
+    "auto": "自动（有模型用模型，没有就用本地词典）",
+    "local": "本地词典（免费 · 离线 · 可解释）",
+    "llm": "模型分析（更准，消耗 token）",
+}
+
+# 报告分享（只读链接）与 Word 导出的设置键
+SHARE_BASE_URL_SETTING = "report.share_base_url"
+SHARE_TTL_SETTING = "report.share_ttl_days"
+DOCX_STYLE_SETTING = "report.docx_style"
+SHARE_TTL_DEFAULT_DAYS = 7
+SHARE_TTL_RANGE = (1, 90)
+_SHARE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+
+
+def DocxStyle_defaults() -> Dict[str, Any]:
+    """Word 排版的默认值（设置页「恢复默认」用同一份）。"""
+    from docx_writer import DocxStyle
+
+    return DocxStyle().to_dict()
+
 
 ALL_PLATFORMS: List[str] = ["xhs", "dy", "ks", "bili", "wb", "tieba", "zhihu"]
 CONTENT_TABLES: List[str] = [
@@ -218,6 +246,87 @@ def _parse_date_value(value: Any, default: date) -> date:
 # ---------------------------------------------------------------------------
 # 事件发布（契约 §2.1：报告终态 → 通知服务）
 # ---------------------------------------------------------------------------
+def _to_int(value: Any, default: int = 0) -> int:
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return default
+
+
+def _to_float(value: Any, default: float = 0.0) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _clip(text: Any, limit: int) -> str:
+    value = re.sub(r"\s+", " ", str(text or "")).strip()
+    if len(value) <= limit:
+        return value
+    return value[: limit - 1].rstrip() + "…"
+
+
+def _build_report_digest(
+    package: Dict[str, Any],
+    title: str,
+    *,
+    sentiment_engine: str = "",
+    window_start: str = "",
+    window_end: str = "",
+) -> Dict[str, Any]:
+    """从数据包里抽一份「能塞进一条推送」的报告摘要。
+
+    通知的价值在于**报告说了什么**，不是「生成完成」这件事。所以这里只挑决策相关字段：
+    窗口、声量、负面占比、风险等级、最热的那条负面内容。全部字段对缺失容错——
+    数据包换版本时宁可少一条信息，也不能让通知渲染失败。
+    """
+    stats = as_dict(package.get("stats"))
+    totals = as_dict(stats.get("totals"))
+    risk = as_dict(stats.get("risk"))
+    sentiment = as_dict(stats.get("sentiment"))
+    overall = as_dict(sentiment.get("overall"))
+    data_quality = as_dict(stats.get("data_quality"))
+    sentiment_info = as_dict(data_quality.get("sentiment"))
+
+    total_items = _to_int(totals.get("items")) or _to_int(as_dict(package.get("counts")).get("total"))
+    analyzed_items = _to_int(sentiment_info.get("analyzed_items"))
+    fallback_items = _to_int(sentiment_info.get("fallback_neutral_items"))
+    # 一条都没打上标 = 情感分析等于没做，报告里的占比不能当结论用
+    sentiment_usable = bool(sentiment_info.get("analyzer_configured")) and (analyzed_items > fallback_items)
+
+    top_negative: Dict[str, Any] = {}
+    events = stats.get("negative_events")
+    if isinstance(events, list) and events:
+        first = as_dict(events[0])
+        if first:
+            text = first.get("title") or first.get("content") or first.get("desc") or ""
+            top_negative = {
+                "title": _clip(text, 42),
+                "platform": str(first.get("platform") or ""),
+                "engagement": _to_int(first.get("engagement")),
+            }
+
+    return {
+        "title": _clip(title, 48),
+        "window_start": str(window_start or ""),
+        "window_end": str(window_end or ""),
+        "total_items": total_items,
+        "contents": _to_int(totals.get("content")),
+        "comments": _to_int(totals.get("comments")),
+        "platforms": _to_int(totals.get("platforms")),
+        "negative_ratio": round(_to_float(as_dict(overall.get("negative")).get("ratio")), 4),
+        "positive_ratio": round(_to_float(as_dict(overall.get("positive")).get("ratio")), 4),
+        "risk_level": str(risk.get("level") or ""),
+        "risk_code": str(risk.get("level_code") or ""),
+        "negative_events": _to_int(risk.get("negative_events")),
+        "negative_comments": _to_int(risk.get("negative_comments")),
+        "sentiment_usable": sentiment_usable,
+        "sentiment_engine": str(sentiment_engine or ""),
+        "top_negative": top_negative,
+    }
+
+
 def _report_event_data(task: Dict[str, Any], *, message: str = "", error: str = "") -> Dict[str, Any]:
     counts = as_dict(task.get("counts"))
     try:
@@ -242,6 +351,7 @@ def _report_event_data(task: Dict[str, Any], *, message: str = "", error: str = 
         "version": int(task.get("current_version") or task.get("version") or 0),
         "title": str(task.get("title") or ""),
         "message": str(message or ""),
+        "digest": as_dict(task.get("digest")),
     }
 
 
@@ -293,9 +403,11 @@ class ReportManager:
         cfg: SidecarConfig,
         report_data_loader: Optional[Callable[[], Tuple[Optional[Callable], str]]] = None,
         llm: Any = None,
+        state: Any = None,
     ) -> None:
         self.cfg = cfg
         self.llm = llm  # 模型 API 服务（LLMService；未配置时报告走本地模板降级）
+        self.state = state  # StateStore（读写 app.db 设置项；None 时用进程内默认值）
         self.reports_dir = Path(cfg.data_dir) / "reports"
         self.reports_dir.mkdir(parents=True, exist_ok=True)
         # 报告中心的模型客户端：与旧远端客户端同 duck 接口，内部直连用户配置的 provider
@@ -303,6 +415,7 @@ class ReportManager:
         self._loader = report_data_loader or _load_report_data_module
         self._build_fn, self._build_error = self._loader()
         self._accepts_keyword_mode: Optional[bool] = None
+        self._accepts_param_cache: Dict[str, bool] = {}
         self._lock = threading.RLock()
         self._tasks: Dict[str, Dict[str, Any]] = {}
         self._queue: "queue.Queue[_ReportJob]" = queue.Queue()
@@ -331,6 +444,299 @@ class ReportManager:
             return bool(self.llm and self.llm.get_default())
         except Exception:  # noqa: BLE001 - 配置读取失败按未配置处理
             return False
+
+    # -- 情感分析引擎 -----------------------------------------------------
+    def sentiment_engine(self) -> str:
+        """读取情感分析引擎设置：auto / local / llm。读不到一律 auto。"""
+        default = SENTIMENT_ENGINE_DEFAULT
+        if self.state is None:
+            return default
+        try:
+            raw = self.state.get_setting(SENTIMENT_ENGINE_SETTING, default)
+        except Exception:  # noqa: BLE001 - 设置表读失败不影响出报告
+            return default
+        value = str(raw or "").strip().lower()
+        return value if value in SENTIMENT_ENGINES else default
+
+    def set_sentiment_engine(self, value: Any) -> Dict[str, Any]:
+        """保存情感分析引擎设置；非法值抛 400。返回最新的情感配置块。"""
+        engine = str(value or "").strip().lower()
+        if engine not in SENTIMENT_ENGINES:
+            raise ServiceError(
+                "INVALID_PARAMS",
+                f"sentiment_engine 必须是 {'/'.join(SENTIMENT_ENGINES)} 之一",
+                400,
+            )
+        if self.state is not None:
+            try:
+                self.state.set_setting(SENTIMENT_ENGINE_SETTING, engine)
+            except Exception as exc:  # noqa: BLE001
+                raise ServiceError(
+                    "SETTINGS_WRITE_FAILED", f"情感引擎设置保存失败：{type(exc).__name__}", 500
+                ) from exc
+        log.info("[reports] 情感分析引擎已设为 %s", engine)
+        return self.sentiment_info()
+
+    # -- 报告分享（只读链接） ---------------------------------------------
+    def _get_setting(self, key: str, default: Any) -> Any:
+        if self.state is None:
+            return default
+        try:
+            value = self.state.get_setting(key, default)
+        except Exception:  # noqa: BLE001 - 设置读失败一律按默认值
+            return default
+        return default if value is None or value == "" else value
+
+    def _put_setting(self, key: str, value: Any) -> None:
+        if self.state is None:
+            return
+        try:
+            self.state.set_setting(key, value)
+        except Exception as exc:  # noqa: BLE001
+            raise ServiceError(
+                "SETTINGS_WRITE_FAILED", f"设置保存失败：{type(exc).__name__}", 500
+            ) from exc
+
+    def share_ttl_days(self) -> int:
+        raw = self._get_setting(SHARE_TTL_SETTING, SHARE_TTL_DEFAULT_DAYS)
+        try:
+            days = int(float(raw))
+        except (TypeError, ValueError):
+            days = SHARE_TTL_DEFAULT_DAYS
+        low, high = SHARE_TTL_RANGE
+        return max(low, min(high, days))
+
+    def share_info(self, base_url: str = "") -> Dict[str, Any]:
+        """分享配置快照：对外地址（可空）、有效期、当前可用基址。
+
+        没配对外地址时，链接只能在本机打开——这是实话，UI 要照实提示，
+        而不是生成一个发出去就打不开的链接。
+        """
+        configured = str(self._get_setting(SHARE_BASE_URL_SETTING, "") or "").strip()
+        effective = configured or str(base_url or "").strip()
+        return {
+            "base_url": configured,
+            "effective_base_url": effective.rstrip("/"),
+            "custom_base_url": bool(configured),
+            "ttl_days": self.share_ttl_days(),
+            "local_only": not bool(configured),
+        }
+
+    def set_share_settings(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        payload = payload if isinstance(payload, dict) else {}
+        if "base_url" in payload:
+            raw = str(payload.get("base_url") or "").strip()
+            if raw:
+                parsed = urlsplit(raw)
+                if parsed.scheme not in ("http", "https") or not parsed.netloc:
+                    raise ServiceError(
+                        "INVALID_PARAMS", "对外地址必须是 http(s):// 开头的完整地址", 400
+                    )
+                raw = raw.rstrip("/")
+            self._put_setting(SHARE_BASE_URL_SETTING, raw)
+        if "ttl_days" in payload:
+            try:
+                days = int(float(payload.get("ttl_days")))
+            except (TypeError, ValueError):
+                raise ServiceError("INVALID_PARAMS", "ttl_days 必须是整数", 400) from None
+            low, high = SHARE_TTL_RANGE
+            if days < low or days > high:
+                raise ServiceError(
+                    "INVALID_PARAMS", f"有效期需在 {low}–{high} 天之间", 400
+                )
+            self._put_setting(SHARE_TTL_SETTING, days)
+        return self.share_info()
+
+    def create_share(
+        self,
+        report_id: str,
+        *,
+        version: int = 0,
+        base_url: str = "",
+        ttl_days: Optional[int] = None,
+        label: str = "",
+    ) -> Dict[str, Any]:
+        """为某个报告版本生成只读分享链接（token 落在 app.db，可撤销、可过期）。"""
+        task = self._require_task(report_id)
+        versions = list(task.get("versions") or [])
+        if not versions:
+            raise ServiceError("REPORT_HTML_NOT_READY", "报告还没有可分享的 HTML", 409)
+        available = [int(item.get("version") or 0) for item in versions]
+        target = int(version or 0) or int(task.get("current_version") or available[-1])
+        if target not in available:
+            raise ServiceError("REPORT_VERSION_NOT_FOUND", f"报告版本 v{target} 不存在", 404)
+
+        days = self.share_ttl_days() if ttl_days is None else max(
+            SHARE_TTL_RANGE[0], min(SHARE_TTL_RANGE[1], int(ttl_days))
+        )
+        token = secrets.token_urlsafe(18)
+        now = int(time.time())
+        expires_at = now + days * 86400
+        if self.state is not None:
+            try:
+                self.state.execute(
+                    "INSERT INTO report_shares(token, report_id, version, label, created_at, expires_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (token, str(report_id), target, str(label or "")[:60], now, expires_at),
+                )
+            except Exception as exc:  # noqa: BLE001
+                raise ServiceError(
+                    "SHARE_CREATE_FAILED", f"分享链接保存失败：{type(exc).__name__}", 500
+                ) from exc
+        info = self.share_info(base_url)
+        return {
+            "token": token,
+            "report_id": str(report_id),
+            "version": target,
+            "url": f"{info['effective_base_url']}/s/{token}",
+            "expires_at": expires_at,
+            "expires_in_days": days,
+            "local_only": info["local_only"],
+            "created_at": now,
+        }
+
+    def list_shares(self, report_id: str) -> Dict[str, Any]:
+        if self.state is None:
+            return {"report_id": str(report_id), "shares": []}
+        rows = self.state.query(
+            "SELECT token, report_id, version, label, created_at, expires_at "
+            "FROM report_shares WHERE report_id = ? ORDER BY created_at DESC",
+            (str(report_id),),
+        )
+        now = int(time.time())
+        return {
+            "report_id": str(report_id),
+            "shares": [
+                {
+                    "token": row["token"],
+                    "version": int(row["version"] or 0),
+                    "label": row["label"] or "",
+                    "created_at": int(row["created_at"] or 0),
+                    "expires_at": int(row["expires_at"] or 0),
+                    "expired": int(row["expires_at"] or 0) <= now,
+                }
+                for row in rows
+            ],
+        }
+
+    def revoke_share(self, token: str) -> Dict[str, Any]:
+        if self.state is None:
+            return {"revoked": 0}
+        removed = self.state.execute(
+            "DELETE FROM report_shares WHERE token = ?", (str(token or "").strip(),)
+        )
+        return {"revoked": int(removed or 0)}
+
+    def resolve_share(self, token: str) -> Dict[str, Any]:
+        """公开访问用：token → 报告 HTML。过期/不存在统一 404（不区分，避免探测）。"""
+        token = str(token or "").strip()
+        if not token or not _SHARE_TOKEN_RE.match(token):
+            raise ServiceError("SHARE_NOT_FOUND", "链接不存在或已失效", 404)
+        if self.state is None:
+            raise ServiceError("SHARE_NOT_FOUND", "链接不存在或已失效", 404)
+        rows = self.state.query(
+            "SELECT report_id, version, expires_at FROM report_shares WHERE token = ?", (token,)
+        )
+        if not rows:
+            raise ServiceError("SHARE_NOT_FOUND", "链接不存在或已失效", 404)
+        row = rows[0]
+        if int(row["expires_at"] or 0) <= int(time.time()):
+            raise ServiceError("SHARE_EXPIRED", "链接已过期", 410)
+        payload = self.get_html(str(row["report_id"]), int(row["version"] or 0) or None)
+        return {
+            "report_id": str(row["report_id"]),
+            "version": int(payload.get("version") or 0),
+            "html": str(payload.get("html") or ""),
+            "expires_at": int(row["expires_at"] or 0),
+        }
+
+    # -- Word 导出 --------------------------------------------------------
+    def docx_style(self) -> Any:
+        from docx_writer import DocxStyle
+
+        raw = self._get_setting(DOCX_STYLE_SETTING, None)
+        if isinstance(raw, str):
+            try:
+                raw = json.loads(raw)
+            except (TypeError, ValueError):
+                raw = None
+        return DocxStyle.from_dict(raw)
+
+    def docx_style_info(self) -> Dict[str, Any]:
+        style = self.docx_style()
+        return {"style": style.to_dict(), "defaults": DocxStyle_defaults()}
+
+    def set_docx_style(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        from docx_writer import DocxStyle
+
+        current = self.docx_style().to_dict()
+        merged = dict(current)
+        for key, value in (payload or {}).items():
+            if key in merged:
+                merged[key] = value
+        style = DocxStyle.from_dict(merged)
+        self._put_setting(DOCX_STYLE_SETTING, json.dumps(style.to_dict(), ensure_ascii=False))
+        return {"style": style.to_dict(), "defaults": DocxStyle_defaults()}
+
+    def clear_sentiment_cache(self) -> Dict[str, Any]:
+        """清空情感打标缓存：切换引擎 / 更新本地词表后，让下一份报告重新打标。
+
+        缓存是按 (平台, 类型, 条目, 文本哈希) 命中的，不随引擎变化失效；
+        所以「换了引擎却没变化」必须靠这里显式清一次。
+        """
+        try:
+            from report_sentiment import clear_sentiment_cache as _clear
+        except Exception as exc:  # noqa: BLE001 - 报告数据组件缺失时给出明确错误
+            raise ServiceError(
+                "REPORT_DATA_UNAVAILABLE", f"情感缓存组件不可用：{type(exc).__name__}", 503
+            ) from exc
+        app_db = Path(str(self.cfg.data_dir)) / "app.db"
+        removed = 0
+        try:
+            removed = int(_clear(str(app_db)) or 0)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("[reports] 清空情感缓存失败：%s", exc)
+        log.info("[reports] 情感缓存已清空 %s 行", removed)
+        return {"cleared": removed, "app_db": str(app_db), "sentiment": self.sentiment_info()}
+
+    def sentiment_info(self) -> Dict[str, Any]:
+        """情感分析配置快照（设置页展示用）。"""
+        engine = self.sentiment_engine()
+        llm_ready = self.configured
+        effective = "llm" if (engine == "llm" or (engine == "auto" and llm_ready)) and llm_ready else "local"
+        return {
+            "engine": engine,
+            "engine_options": [
+                {"value": code, "label": SENTIMENT_ENGINE_LABELS.get(code, code)} for code in SENTIMENT_ENGINES
+            ],
+            "effective": effective,
+            "llm_configured": llm_ready,
+            "local": sentiment_local.describe(),
+            "custom_words_path": str(Path(str(self.cfg.data_dir)) / sentiment_local.CUSTOM_WORDS_FILENAME),
+        }
+
+    def _select_sentiment_analyzer(self) -> Tuple[Optional[Callable], str, str]:
+        """按设置返回 (analyzer, 实际使用的引擎, 写进报告数据的模型标识)。
+
+        * ``local``：永远用本地词典（零成本、离线、能说出命中词）；
+        * ``llm``：要求已配置模型，否则回退本地词典（不让报告因为没配 key 就退化成「全中性」）；
+        * ``auto``：配了模型就用模型，没配就用本地词典。
+        """
+        engine = self.sentiment_engine()
+        llm_ready = self.configured
+        provider = {}
+        if llm_ready:
+            try:
+                provider = self._default_provider() or {}
+            except Exception:  # noqa: BLE001
+                provider = {}
+        if engine == "local" or (engine == "auto" and not llm_ready) or (engine == "llm" and not llm_ready):
+            if engine == "llm" and not llm_ready:
+                log.warning("[reports] 情感引擎设为 llm 但未配置模型，本次回退本地词典")
+            analyzer = sentiment_local.make_analyzer(str(self.cfg.data_dir))
+            return analyzer, "local", f"{sentiment_local.ANALYZER_NAME}@{sentiment_local.LEXICON_VERSION}"
+        model = str(provider.get("model") or provider.get("name") or "llm")
+        return self.ai.analyze_sentiment, "llm", model
 
     def shutdown(self) -> None:
         self._stop_event.set()
@@ -439,6 +845,7 @@ class ReportManager:
                 "schema_version": SCHEMA_VERSION,
                 "report_data_ready": self._build_fn is not None,
                 "report_data_error": self._build_error,
+                "sentiment": self.sentiment_info(),
                 "reports_dir": str(self.reports_dir),
                 "timeout_seconds": self.poll_timeout,
                 "max_versions": MAX_VERSIONS,
@@ -597,6 +1004,88 @@ class ReportManager:
             raise ServiceError("REPORT_HTML_NOT_READY", f"报告 HTML 文件不存在：{path.name}", 404)
         return {"ok": True, "file_path": str(path)}
 
+    def export_docx(
+        self, report_id: str, *, version: Optional[int] = None, open_after: bool = False
+    ) -> Dict[str, Any]:
+        """把某个报告版本导出成 .docx（用上次生成时落盘的 package.json，不重新统计）。"""
+        task = self._require_task(report_id)
+        versions = list(task.get("versions") or [])
+        if not versions:
+            raise ServiceError("REPORT_HTML_NOT_READY", "报告还没有生成内容，无法导出 Word", 409)
+        available = [int(item.get("version") or 0) for item in versions]
+        target = int(version or 0) or int(task.get("current_version") or available[-1])
+        if target not in available:
+            raise ServiceError("REPORT_VERSION_NOT_FOUND", f"报告版本 v{target} 不存在", 404)
+        package = self._load_saved_package(str(report_id))
+        if not package:
+            raise ServiceError(
+                "REPORT_DATA_UNAVAILABLE",
+                "报告数据包不存在（旧版本报告或数据已被清理），请重新生成报告后再导出",
+                409,
+            )
+        # AI 叙述单独落在 narrative_v{n}.json，不在 package.json 里；
+        # 不补这一步，Word 就只用 stats 拼文案，和 HTML 里的 AI 叙述对不上。
+        narrative = self._load_narrative(str(report_id), target)
+        if narrative:
+            package = dict(package)
+            package["narrative"] = narrative
+        try:
+            from report_docx import render_docx
+        except Exception as exc:  # noqa: BLE001 - 组件缺失要给出可读原因
+            raise ServiceError(
+                "DOCX_EXPORT_UNAVAILABLE", f"Word 导出组件不可用：{type(exc).__name__}", 503
+            ) from exc
+        title = str(task.get("title") or "").strip() or _default_title(task)
+        entry = next((item for item in versions if int(item.get("version") or 0) == target), {})
+        instruction = ""
+        if isinstance(entry, dict):
+            instruction = str(entry.get("instruction") or "")
+        try:
+            result = render_docx(
+                package,
+                title=title,
+                version=target,
+                instruction=instruction,
+                style=self.docx_style(),
+                footer_text="舆见 OpinionLens",
+            )
+        except Exception as exc:  # noqa: BLE001 - 渲染失败转成可读错误，不抛栈
+            log.exception("报告 %s 导出 Word 失败", report_id)
+            raise ServiceError(
+                "DOCX_EXPORT_FAILED", f"Word 生成失败：{type(exc).__name__}: {exc}", 500
+            ) from exc
+        data = result.get("docx") if isinstance(result, dict) else None
+        if not isinstance(data, (bytes, bytearray)) or not data:
+            raise ServiceError("DOCX_EXPORT_FAILED", "Word 生成结果为空", 500)
+        directory = self._report_dir(str(report_id))
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / f"v{target}.docx"
+        tmp = directory / f"v{target}.docx.tmp"
+        tmp.write_bytes(bytes(data))
+        os.replace(tmp, path)
+        log.info("报告 %s v%s 已导出 Word：%s（%s 字节）", report_id, target, path.name, len(data))
+        payload: Dict[str, Any] = {
+            "ok": True,
+            "report_id": str(report_id),
+            "version": target,
+            "file_path": str(path),
+            "bytes": len(data),
+            "style": self.docx_style().to_dict(),
+        }
+        if open_after:
+            try:
+                if os.name == "nt":
+                    os.startfile(str(path))  # type: ignore[attr-defined]
+                elif sys.platform == "darwin":
+                    subprocess.Popen(["open", str(path)])
+                else:
+                    subprocess.Popen(["xdg-open", str(path)])
+                payload["opened"] = True
+            except Exception:  # noqa: BLE001 - 打不开不影响导出成功
+                log.warning("打开导出的 Word 失败（忽略）", exc_info=True)
+                payload["opened"] = False
+        return payload
+
     # -- 对外：创建 / 修订 ------------------------------------------------
     def create_report(self, body: Dict[str, Any]) -> Dict[str, Any]:
         # 模型 API 未配置/不可用不再拒绝，会走本地模板兜底（degraded）
@@ -746,16 +1235,19 @@ class ReportManager:
             error=None,
         )
         started = time.monotonic()
+        sentiment_analyzer, sentiment_engine_used, sentiment_model = self._select_sentiment_analyzer()
         build_kwargs: Dict[str, Any] = {
             "db_path": str(self.cfg.media_db),
             "window_start": task["window_start"],
             "window_end": task["window_end"],
             "keywords": list(task.get("keywords") or []),
             "platforms": list(task.get("platforms") or []),
-            "sentiment_analyzer": self.ai.analyze_sentiment,
+            "sentiment_analyzer": sentiment_analyzer,
             "report_date": task["window_end"],
             "data_dir": str(self.cfg.data_dir),
         }
+        if self._build_accepts_param("sentiment_model"):
+            build_kwargs["sentiment_model"] = sentiment_model
         # keyword_mode 只有真实 report_data 认识（替身/旧版模块签名里没有），按签名决定是否传，
         # 避免 selftest 注入的 _fake_report_data 因多一个参数报 TypeError。
         if self._build_accepts_keyword_mode():
@@ -780,6 +1272,13 @@ class ReportManager:
         title = _resolve_report_title(task, str(package_report.get("title") or ""))
         _apply_report_title(package, title)
         self._save_package_assets(report_id, package)
+        digest = _build_report_digest(
+            package,
+            title,
+            sentiment_engine=sentiment_engine_used,
+            window_start=str(task.get("window_start") or ""),
+            window_end=str(task.get("window_end") or ""),
+        )
         self._update(
             report_id,
             stage="probing",
@@ -788,6 +1287,9 @@ class ReportManager:
             counts=as_dict(package.get("counts")),
             stats_fingerprint=str((package.get("meta") or {}).get("stats_fingerprint") or ""),
             package_schema_version=str(package.get("schema_version") or ""),
+            sentiment_engine=sentiment_engine_used,
+            sentiment_model=sentiment_model,
+            digest=digest,
         )
         log.info(
             "报告 %s 数据包构建完成（%.1fs，条数=%s），开始生成 AI 叙述…",
@@ -1136,6 +1638,21 @@ class ReportManager:
         except OSError:
             log.exception("报告数据包落盘失败：%s", report_id)
 
+    def _load_narrative(self, report_id: str, version: int) -> Optional[Dict[str, Any]]:
+        """读取某一版的 AI 叙述缓存（narrative_v{n}.json）；没有就返回 None。
+
+        叙述与数据包分开落盘（数据包用于重渲染，叙述用于修订），导出 Word 需要两者都在。
+        """
+        path = self._report_dir(str(report_id)) / f"narrative_v{int(version)}.json"
+        if not path.is_file():
+            return None
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            log.warning("叙述文件读取失败（忽略，Word 将使用统计口径文案）：%s", path.name)
+            return None
+        return data if isinstance(data, dict) and data else None
+
     def _load_saved_package(self, report_id: str) -> Optional[Dict[str, Any]]:
         directory = self._report_dir(report_id)
         package_path = directory / "package.json"
@@ -1193,6 +1710,23 @@ class ReportManager:
         self._build_fn, self._build_error = self._loader()
         self._accepts_keyword_mode = None  # 换了实现 → 重新探测签名
         return self._build_fn
+
+    def _build_accepts_param(self, name: str) -> bool:
+        """构建函数是否接受某个关键字参数（替身/旧版模块的签名更窄）。"""
+        cached = self._accepts_param_cache.get(name)
+        if cached is not None:
+            return cached
+        accepts = False
+        if self._build_fn is not None:
+            try:
+                params = inspect.signature(self._build_fn).parameters
+                accepts = name in params or any(
+                    param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()
+                )
+            except (TypeError, ValueError):  # 内置/部分 C 扩展 callable 取不到签名
+                accepts = False
+        self._accepts_param_cache[name] = accepts
+        return accepts
 
     def _build_accepts_keyword_mode(self) -> bool:
         """构建函数是否认识 ``keyword_mode``（替身/旧版模块没有该参数）。

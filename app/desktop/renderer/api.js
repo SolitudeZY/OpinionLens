@@ -160,8 +160,64 @@
 
   /* ------------------------------------------------------------ reports */
   Api.reportConfig = function () { return this._request('/api/reports/config', { timeout: 8000 }); };
+  /** 情感分析引擎（auto | local | llm）：local = 本地词典，免费离线 */
+  Api.setSentimentEngine = function (engine) {
+    return this._request('/api/reports/sentiment-engine', {
+      method: 'POST', body: { engine: String(engine || '') }, timeout: 10000
+    });
+  };
+  /** 清空情感打标缓存（换引擎 / 改本地词表后重新打标） */
+  Api.clearSentimentCache = function () {
+    return this._request('/api/reports/sentiment-cache/clear', { method: 'POST', body: {}, timeout: 15000 });
+  };
   /** 模型 API 连接探测：{ok,configured,connected,base_url,provider_name,model,latency_ms,error,local_fallback} */
   Api.reportConnection = function () { return this._request('/api/reports/connection', { timeout: 8000 }); };
+  /* ---- 报告分享（只读链接） ---- */
+  Api.createReportShare = function (reportId, payload) {
+    return this._request('/api/reports/' + encodeURIComponent(reportId) + '/share', {
+      method: 'POST', body: payload || {}, timeout: 12000
+    });
+  };
+  Api.listReportShares = function (reportId) {
+    return this._request('/api/reports/' + encodeURIComponent(reportId) + '/shares', { timeout: 10000 });
+  };
+  Api.revokeReportShare = function (token) {
+    return this._request('/api/reports/shares/' + encodeURIComponent(token), {
+      method: 'DELETE', timeout: 10000
+    });
+  };
+  Api.getShareSettings = function () { return this._request('/api/reports/share-settings', { timeout: 8000 }); };
+  Api.putShareSettings = function (body) {
+    return this._request('/api/reports/share-settings', { method: 'PUT', body: body || {}, timeout: 10000 });
+  };
+  /* ---- Word 导出 ---- */
+  Api.exportReportDocx = function (reportId, payload) {
+    return this._request('/api/reports/' + encodeURIComponent(reportId) + '/docx', {
+      method: 'POST', body: payload || {}, timeout: 90000
+    });
+  };
+  Api.getDocxStyle = function () { return this._request('/api/reports/docx-style', { timeout: 8000 }); };
+  Api.putDocxStyle = function (body) {
+    return this._request('/api/reports/docx-style', { method: 'PUT', body: body || {}, timeout: 10000 });
+  };
+  /* ---- 定时采集 ---- */
+  Api.listSchedules = function () { return this._request('/api/schedules', { timeout: 10000 }); };
+  Api.createSchedule = function (payload) {
+    return this._request('/api/schedules', { method: 'POST', body: payload || {}, timeout: 12000 });
+  };
+  Api.updateSchedule = function (jobId, payload) {
+    return this._request('/api/schedules/' + encodeURIComponent(jobId), {
+      method: 'PATCH', body: payload || {}, timeout: 12000
+    });
+  };
+  Api.deleteSchedule = function (jobId) {
+    return this._request('/api/schedules/' + encodeURIComponent(jobId), { method: 'DELETE', timeout: 10000 });
+  };
+  Api.runScheduleNow = function (jobId) {
+    return this._request('/api/schedules/' + encodeURIComponent(jobId) + '/run', {
+      method: 'POST', body: {}, timeout: 12000
+    });
+  };
   /** 报告关键词候选项：来自已采集数据的 source_keyword 去重列表 */
   Api.reportsKeywords = function () { return this._request('/api/reports/keywords', { timeout: 8000 }); };
   Api.generateReport = function (payload) {

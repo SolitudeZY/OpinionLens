@@ -15,7 +15,7 @@
 
 'use strict';
 
-const { app, BrowserWindow, Menu, dialog, ipcMain, shell, net } = require('electron');
+const { app, BrowserWindow, Menu, dialog, ipcMain, shell, net, Tray, nativeImage } = require('electron');
 const { spawn, spawnSync } = require('node:child_process');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
@@ -96,6 +96,7 @@ function parseCli(argv) {
   const opts = {
     screenshotPath: null,
     noSidecar: false,
+    tray: false,
     dev: false,
     rawNoSandbox: false,
     demoLogin: false,
@@ -128,6 +129,9 @@ function parseCli(argv) {
       opts.forceSidecarEntry = path.join(APP_DIR, 'sidecar', '__not_exists__.py');
     } else if (arg === '--no-sandbox') {
       opts.rawNoSandbox = true;
+    } else if (arg === '--tray') {
+      // 后台常驻：只起 sidecar + 托盘图标，不创建主窗口（开机自启 / 定时采集靠这个模式）
+      opts.tray = true;
     } else if (arg === '--dev') {
       opts.dev = true;
     }
@@ -136,6 +140,10 @@ function parseCli(argv) {
 }
 
 const CLI = parseCli(process.argv);
+
+// --tray 与 --screenshot 撞车时让 --tray 退位：selftest / 安装包验收都靠 --screenshot 拿真窗口画面，
+// 托盘模式不建窗口会让截图永远等不到渲染完成。这样既有的截图与 e2e 入口行为保持一字不变。
+const TRAY_MODE = Boolean(CLI.tray) && !CLI.screenshotPath;
 
 // 受限运行环境（CI / 沙箱 / 本机 DSH 会话）中，Chromium 渲染进程可能直接 launch-failed
 // （render-process-gone: launch-failed, exitCode 18），窗口会白屏。
@@ -874,6 +882,142 @@ async function createMainWindow() {
 }
 
 // -----------------------------------------------------------------------------
+// 托盘常驻（--tray）：不建窗口，只挂右下角托盘；窗口由用户按需唤起
+// 常驻场景是「后台定时采集」，一张 1400×900 的窗口对用户没有价值，还会抢焦点。
+// -----------------------------------------------------------------------------
+let tray = null;               // 必须模块级持有：局部变量被 GC 后托盘图标会直接消失
+const TRAY_TOOLTIP = '舆见 OpinionLens · 后台运行中';
+const REPORTS_DIR = path.join(DATA_DIR, 'reports');
+
+/**
+ * 托盘图标候选：沿用 RENDERER_INDEX / PRELOAD_PATH 那套解析（开发=__dirname，
+ * 打包=app.asar 内），再补一份 resources 下的拷贝，兼容「renderer 不进 asar」的构建产物。
+ */
+function trayIconCandidates() {
+  const names = ['app-icon.ico', 'app-icon-1024.png'];
+  const dirs = [path.join(DESKTOP_DIR, 'renderer', 'assets')];
+  if (IS_PACKAGED) dirs.push(path.join(RES_DIR, 'renderer', 'assets'));
+  const candidates = [];
+  for (const dir of dirs) {
+    for (const name of names) candidates.push(path.join(dir, name));
+  }
+  return candidates;
+}
+
+/** 逐个候选尝试；全部不可用时返回 null，由调用方降级为「不挂托盘」 */
+function loadTrayImage() {
+  for (const candidate of trayIconCandidates()) {
+    try {
+      if (!fs.existsSync(candidate)) continue;
+      const image = nativeImage.createFromPath(candidate);
+      if (!image.isEmpty()) return { image, iconPath: candidate };
+    } catch (error) {
+      appendMainLog(`读取托盘图标失败（${candidate}）：${error.message}`);
+    }
+  }
+  return { image: null, iconPath: null };
+}
+
+/** 把窗口唤到前台；没有窗口时只有托盘模式才补建（非托盘模式保持原语义：什么都不做） */
+function showMainWindow() {
+  if (mainWindow) {
+    // Win 上最小化窗口直接 show() 不会还原，先 restore 再 show
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
+    mainWindow.focus();
+    return mainWindow;
+  }
+  if (!TRAY_MODE) return null;
+  // 复用同一套窗口创建逻辑，避免出现第二份配置漂移
+  createMainWindow().catch((error) => {
+    appendMainLog(`托盘唤起窗口失败：${error.message}`);
+  });
+  return mainWindow;
+}
+
+async function openReportsDir() {
+  try {
+    // 报告目录由 sidecar 首次出报告时创建；托盘可能被更早点开，这里先补齐
+    fs.mkdirSync(REPORTS_DIR, { recursive: true });
+    const error = await shell.openPath(REPORTS_DIR);
+    if (error) appendMainLog(`打开报告目录失败：${error}`);
+  } catch (error) {
+    appendMainLog(`打开报告目录异常：${error.message}`);
+  }
+}
+
+function readAutoLaunch() {
+  try {
+    return Boolean(app.getLoginItemSettings().openAtLogin);
+  } catch (_) {
+    return false;
+  }
+}
+
+function setAutoLaunch(enabled) {
+  try {
+    // args 里带上 --tray：开机拉起的是「后台常驻」形态，不会在用户登录时弹窗口
+    app.setLoginItemSettings({ openAtLogin: enabled, args: ['--tray'] });
+    appendMainLog(`开机自启已${enabled ? '开启' : '关闭'}（args=--tray）`);
+    if (!IS_PACKAGED) {
+      // 开发态自启项指向 electron.exe 本体（没有应用目录参数），只有打包后才能真用
+      appendMainLog('[WARN] 未打包运行：开机自启项指向 electron.exe，请在安装版里验证');
+    }
+  } catch (error) {
+    appendMainLog(`设置开机自启失败：${error.message}`);
+  }
+  // 勾选状态必须来自系统真实值：设置失败时也要把菜单刷回真实状态，别显示假的勾
+  refreshTrayMenu();
+}
+
+function buildTrayMenu() {
+  return Menu.buildFromTemplate([
+    { label: '打开舆见', click: () => { showMainWindow(); } },
+    { label: '在浏览器打开报告目录', click: () => { openReportsDir(); } },
+    { type: 'separator' },
+    {
+      label: '开机自动启动',
+      type: 'checkbox',
+      checked: readAutoLaunch(),
+      click: (item) => { setAutoLaunch(Boolean(item && item.checked)); },
+    },
+    // 退出沿用 before-quit / will-quit 现有的 sidecar 清理，不另造一套
+    { label: '退出', click: () => { app.quit(); } },
+  ]);
+}
+
+function refreshTrayMenu() {
+  if (!tray) return;
+  tray.setContextMenu(buildTrayMenu());
+}
+
+/** 创建托盘；图标缺失或环境无托盘支持时只记日志，绝不让进程退出（后台采集还要跑） */
+function createTray() {
+  const { image, iconPath } = loadTrayImage();
+  if (!image) {
+    appendMainLog(`[WARN] 托盘图标缺失或无法解码，跳过托盘创建（候选：${trayIconCandidates().join(' | ')}）`);
+    console.warn('##TRAY_ICON_MISSING##');
+    return null;
+  }
+  try {
+    tray = new Tray(image);
+  } catch (error) {
+    // 无交互会话（服务/受限桌面）里 Tray 可能直接抛错，属于可降级失败
+    tray = null;
+    appendMainLog(`[WARN] 创建托盘失败，应用继续以无托盘方式运行：${error.message}`);
+    console.warn(`##TRAY_ERROR##${error.message}`);
+    return null;
+  }
+  tray.setToolTip(TRAY_TOOLTIP);
+  refreshTrayMenu();
+  // 左键单击/双击直接开界面；右键由 setContextMenu 的菜单接管
+  tray.on('click', () => { showMainWindow(); });
+  tray.on('double-click', () => { showMainWindow(); });
+  appendMainLog(`托盘已创建：${iconPath}`);
+  return tray;
+}
+
+// -----------------------------------------------------------------------------
 // 版本更新（GitHub Release）—— 主进程代 renderer 联网，renderer 不直连外网
 // 契约 §4.1：app:checkUpdate / app:downloadUpdate / app:runUpdateInstaller
 // -----------------------------------------------------------------------------
@@ -1325,6 +1469,31 @@ function relaunchApp() {
 // IPC（对齐 CONTRACT §4.1/4.2）
 // -----------------------------------------------------------------------------
 function registerIpc() {
+  // 后台常驻：开机自启（拉起 --tray，只跑 sidecar 与托盘，不弹窗口）
+  ipcMain.handle('app:getAutoLaunch', () => ({
+    ok: true,
+    openAtLogin: readAutoLaunch(),
+    packaged: IS_PACKAGED,
+  }));
+  ipcMain.handle('app:setAutoLaunch', (_event, payload) => {
+    const enabled = Boolean(payload && payload.enabled);
+    try {
+      app.setLoginItemSettings({ openAtLogin: enabled, args: ['--tray'] });
+      if (!IS_PACKAGED) {
+        appendMainLog('[WARN] 未打包运行：自启项指向 electron.exe，仅在安装版可用');
+      }
+      refreshTrayMenu(); // 托盘菜单的勾选状态要跟着变
+      return { ok: true, openAtLogin: readAutoLaunch(), packaged: IS_PACKAGED };
+    } catch (error) {
+      appendMainLog(`设置开机自启失败：${error.message}`);
+      return {
+        ok: false,
+        openAtLogin: readAutoLaunch(),
+        packaged: IS_PACKAGED,
+        error: error.message,
+      };
+    }
+  });
   ipcMain.handle('app:info', () => ({
     baseUrl: STATE.baseUrl,
     token: STATE.token,
@@ -1774,11 +1943,9 @@ function bootstrapSingleInstance() {
     return false;
   }
   app.on('second-instance', () => {
-    if (mainWindow) {
-      if (mainWindow.isMinimized()) mainWindow.restore();
-      mainWindow.show();
-      mainWindow.focus();
-    }
+    // 第二个实例被拦下：把已有实例唤到前台。托盘模式下窗口可能还没建出来，
+    // 交给 showMainWindow 按需补建；非托盘模式仍沿用「有窗口才动」的旧语义。
+    showMainWindow();
   });
   return true;
 }
@@ -1795,6 +1962,14 @@ app.whenReady().then(async () => {
   if (!bootstrapSingleInstance()) return;
   registerIpc();
 
+  if (TRAY_MODE) {
+    // 自动化验证靠这行 grep；同时落一份到 main.log
+    console.log('##TRAY_MODE##');
+    appendMainLog('后台常驻（tray）模式启动：不创建主窗口，sidecar 照常拉起');
+    // 托盘先挂上：sidecar 万一失败，用户仍能从托盘打开界面看到错误横幅
+    createTray();
+  }
+
   try {
     await startSidecar();
   } catch (error) {
@@ -1802,7 +1977,12 @@ app.whenReady().then(async () => {
     appendMainLog(`sidecar 未就绪（继续创建窗口）：${error.message}`);
   }
 
-  await createMainWindow();
+  if (TRAY_MODE) {
+    // 托盘模式不建窗口：sidecar 失败原因只记日志，等用户点「打开舆见」时由窗口内横幅呈现
+    appendMainLog(`托盘模式：主窗口未创建（sidecar ok=${STATE.sidecar.ok}）`);
+  } else {
+    await createMainWindow();
+  }
 
   /* 启动后静默检查一次更新（每天上限一次；有更新只推事件，不弹窗打扰） */
   scheduleAutoCheck();
@@ -1816,6 +1996,8 @@ app.whenReady().then(async () => {
 });
 
 app.on('window-all-closed', () => {
+  // 托盘常驻模式：关窗只是收起界面，sidecar 与后续定时采集必须继续活着
+  if (TRAY_MODE && tray) return;
   killSidecarProcessTree();
   app.quit();
 });
@@ -1827,6 +2009,15 @@ app.on('before-quit', () => {
 
 app.on('will-quit', () => {
   killSidecarProcessTree();
+  // 显式销毁，避免退出后通知区残留一个点不动的图标
+  if (tray) {
+    try {
+      tray.destroy();
+    } catch (_) {
+      /* ignore */
+    }
+    tray = null;
+  }
 });
 
 process.on('uncaughtException', (error) => {
@@ -1836,7 +2027,8 @@ process.on('uncaughtException', (error) => {
   } catch (_) {
     /* ignore */
   }
-  if (!mainWindow) app.exit(1);
+  // 托盘常驻是后台采集的唯一入口，无窗口时也自愈继续跑；普通无窗口进程仍按原逻辑退出
+  if (!mainWindow && !TRAY_MODE) app.exit(1);
 });
 
 process.on('unhandledRejection', (reason) => {

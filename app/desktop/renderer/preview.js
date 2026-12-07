@@ -15,6 +15,18 @@
   var DATA_DIR = 'C:\\Users\\Public\\OpinionLens\\app-data';
   var LOGS_DIR = DATA_DIR + '\\logs';
   var EXPORTS_DIR = DATA_DIR + '\\exports';
+  // 情感分析引擎（预览态可点击切换，不落库）
+  var PREVIEW_SENTIMENT = { engine: 'auto' };
+  // 定时任务（预览态内存数据，新建/删除都只影响本页）
+  var PREVIEW_SCHEDULES = [];
+  var PREVIEW_DOCX_STYLE = {
+    body_font: '宋体', body_font_ascii: 'Times New Roman', heading_font: '黑体',
+    heading_font_ascii: 'Arial', body_size: 10.5, h1_size: 15, h2_size: 12,
+    table_size: 9, title_size: 22, line_spacing: 1.4, margin_cm: 2.2,
+    heading_color: '1F2329', body_color: '333333', first_line_indent: true,
+    table_borders: true, footer_page_number: true, footer_text: ''
+  };
+  var PREVIEW_SHARES = [];
 
   function nowSec() { return Math.floor(Date.now() / 1000); }
   function iso(ms) { return new Date(ms).toISOString(); }
@@ -2050,12 +2062,125 @@
         var q = String(new URLSearchParams(window.location.search || '').get('reportConfig') || '').toLowerCase();
         missing = q === 'missing' || q === 'unconfigured' || q === '0';
       } catch (e) { missing = false; }
+      var sentiment = {
+        engine: PREVIEW_SENTIMENT.engine,
+        engine_options: [
+          { value: 'auto', label: '自动（有模型用模型，没有就用本地词典）' },
+          { value: 'local', label: '本地词典（免费 · 离线 · 可解释）' },
+          { value: 'llm', label: '模型分析（更准，消耗 token）' }
+        ],
+        effective: !missing && PREVIEW_SENTIMENT.engine !== 'local' ? 'llm' : 'local',
+        llm_configured: !missing,
+        local: {
+          engine: 'local-lexicon', version: 'v1', available: true,
+          sizes: { positive: 370, negative: 445, phrase: 219 },
+          total_words: 1034, negators: 41, degree: 41, noise: 30
+        },
+        custom_words_path: 'C:\\Users\\你\\AppData\\Roaming\\OpinionLens\\sentiment_words.txt'
+      };
       return delay(160, missing
-        ? { configured: false, provider_name: '', model: '', base_url: '', degraded_fallback: true }
+        ? { configured: false, provider_name: '', model: '', base_url: '', degraded_fallback: true, sentiment: sentiment }
         : {
             configured: true, provider_name: 'DeepSeek 官方', model: 'deepseek-chat',
-            base_url: 'https://api.deepseek.com', degraded_fallback: true
+            base_url: 'https://api.deepseek.com', degraded_fallback: true, sentiment: sentiment
           });
+    },
+    setSentimentEngine: function (engine) {
+      var value = String(engine || '').trim();
+      if (value !== 'auto' && value !== 'local' && value !== 'llm') {
+        return Promise.reject(new ApiError('http', 'sentiment_engine 必须是 auto/local/llm 之一', 400, 'INVALID_PARAMS'));
+      }
+      PREVIEW_SENTIMENT.engine = value;
+      return this.reportConfig().then(function (cfg) { return cfg.sentiment; });
+    },
+    clearSentimentCache: function () {
+      return delay(220, { cleared: 1284, sentiment: null });
+    },
+    /* ---- 分享链接（预览态只回显，不真生成文件） ---- */
+    getShareSettings: function () {
+      return delay(120, {
+        base_url: '', effective_base_url: 'http://127.0.0.1:8765',
+        custom_base_url: false, ttl_days: 7, local_only: true
+      });
+    },
+    putShareSettings: function (body) {
+      var url = String((body && body.base_url) || '').replace(/\/+$/, '');
+      return delay(160, {
+        base_url: url, effective_base_url: url || 'http://127.0.0.1:8765',
+        custom_base_url: !!url, ttl_days: 7, local_only: !url
+      });
+    },
+    createReportShare: function (reportId) {
+      var token = 'preview-' + Math.random().toString(36).slice(2, 12);
+      var now = nowSec();
+      PREVIEW_SHARES.unshift({ token: token, version: 1, label: '', created_at: now, expires_at: now + 7 * 86400, expired: false });
+      return delay(200, {
+        token: token, report_id: reportId, version: 1,
+        url: 'http://127.0.0.1:8765/s/' + token,
+        expires_at: now + 7 * 86400, expires_in_days: 7, local_only: true, created_at: now
+      });
+    },
+    listReportShares: function (reportId) {
+      return delay(140, { report_id: reportId, shares: PREVIEW_SHARES.slice() });
+    },
+    revokeReportShare: function (token) {
+      PREVIEW_SHARES = PREVIEW_SHARES.filter(function (item) { return item.token !== token; });
+      return delay(120, { revoked: 1 });
+    },
+    /* ---- Word 导出（预览态返回假路径） ---- */
+    exportReportDocx: function (reportId) {
+      return delay(400, {
+        ok: true, report_id: reportId, version: 1, bytes: 8421,
+        file_path: EXPORTS_DIR + '\\预览报告.docx', style: PREVIEW_DOCX_STYLE
+      });
+    },
+    getDocxStyle: function () {
+      var defaults = {
+        body_font: '宋体', body_font_ascii: 'Times New Roman', heading_font: '黑体',
+        heading_font_ascii: 'Arial', body_size: 10.5, h1_size: 15, h2_size: 12,
+        table_size: 9, title_size: 22, line_spacing: 1.4, margin_cm: 2.2,
+        heading_color: '1F2329', body_color: '333333', first_line_indent: true,
+        table_borders: true, footer_page_number: true, footer_text: ''
+      };
+      return delay(140, { style: Object.assign({}, PREVIEW_DOCX_STYLE), defaults: defaults });
+    },
+    putDocxStyle: function (body) {
+      Object.assign(PREVIEW_DOCX_STYLE, body || {});
+      return delay(160, { style: Object.assign({}, PREVIEW_DOCX_STYLE), defaults: PREVIEW_DOCX_STYLE });
+    },
+    /* ---- 定时采集（预览态内存 CRUD） ---- */
+    listSchedules: function () {
+      return delay(180, { jobs: PREVIEW_SCHEDULES.slice(), executing: '', now: nowSec() });
+    },
+    createSchedule: function (payload) {
+      var body = payload || {};
+      var now = nowSec();
+      var job = {
+        job_id: 'sch_preview_' + Math.random().toString(36).slice(2, 8),
+        name: body.name || '', enabled: true, time: body.time || '09:00',
+        weekdays: Array.isArray(body.weekdays) ? body.weekdays : [0, 1, 2, 3, 4],
+        keywords: body.keywords || [], platforms: body.platforms || [],
+        max_notes: Number(body.max_notes || 60), comments: !!body.comments,
+        max_comments: Number(body.max_comments || 20), make_report: !!body.make_report,
+        report_days: Number(body.report_days || 1), next_run_at: now + 3600,
+        last_run_at: 0, last_run_id: '', last_status: '', last_error: '', running: false
+      };
+      PREVIEW_SCHEDULES.push(job);
+      return delay(220, job);
+    },
+    updateSchedule: function (jobId, payload) {
+      var hit = null;
+      PREVIEW_SCHEDULES.forEach(function (job) {
+        if (job.job_id === jobId) { Object.assign(job, payload || {}); hit = job; }
+      });
+      return delay(180, hit || {});
+    },
+    deleteSchedule: function (jobId) {
+      PREVIEW_SCHEDULES = PREVIEW_SCHEDULES.filter(function (job) { return job.job_id !== jobId; });
+      return delay(140, { deleted: 1 });
+    },
+    runScheduleNow: function (jobId) {
+      return delay(200, { ok: true, job_id: jobId, started: true });
     },
     listReports: function () {
       var list = REPORTS.slice().sort(function (a, b) { return (b._created || 0) - (a._created || 0); })

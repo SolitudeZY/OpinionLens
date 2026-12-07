@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import hmac
+import html
 import json
 import logging
 import os
@@ -41,7 +42,7 @@ import uvicorn  # noqa: E402
 from fastapi import FastAPI, Request  # noqa: E402
 from fastapi.exceptions import RequestValidationError  # noqa: E402
 from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
-from fastapi.responses import JSONResponse  # noqa: E402
+from fastapi.responses import HTMLResponse, JSONResponse  # noqa: E402
 from pydantic import BaseModel, Field  # noqa: E402
 from starlette.exceptions import HTTPException as StarletteHTTPException  # noqa: E402
 
@@ -57,6 +58,7 @@ from events import bus  # noqa: E402  (进程内事件总线：采集/报告/账
 from llm_client import LLMService  # noqa: E402  (模型 API 配置）
 from notify_service import NotifyService  # noqa: E402  (通知推送）
 from report_manager import ReportManager  # noqa: E402
+from scheduler import ScheduleError, ScheduleService  # noqa: E402  (定时采集调度)
 from api_notify import router as notify_router  # noqa: E402
 from api_pool import router as pool_router  # noqa: E402
 from api_providers import router as providers_router  # noqa: E402
@@ -107,6 +109,72 @@ class ReportReviseRequest(BaseModel):
     base_version: Optional[int] = None
 
 
+class SentimentEngineRequest(BaseModel):
+    """报告中心：情感分析引擎（auto | local | llm）。"""
+
+    engine: str = ""
+
+
+class ShareCreateRequest(BaseModel):
+    """报告分享：为某个版本生成只读链接。"""
+
+    version: Optional[int] = None
+    label: str = ""
+    ttl_days: Optional[int] = None
+
+
+class ShareSettingsRequest(BaseModel):
+    """报告分享：对外地址与有效期。"""
+
+    base_url: Optional[str] = None
+    ttl_days: Optional[int] = None
+
+
+class DocxStyleRequest(BaseModel):
+    """Word 导出排版：字段全部可选，只改传进来的那几项。"""
+
+    body_font: Optional[str] = None
+    body_font_ascii: Optional[str] = None
+    heading_font: Optional[str] = None
+    heading_font_ascii: Optional[str] = None
+    body_size: Optional[float] = None
+    h1_size: Optional[float] = None
+    h2_size: Optional[float] = None
+    table_size: Optional[float] = None
+    title_size: Optional[float] = None
+    line_spacing: Optional[float] = None
+    margin_cm: Optional[float] = None
+    heading_color: Optional[str] = None
+    body_color: Optional[str] = None
+    first_line_indent: Optional[bool] = None
+    table_borders: Optional[bool] = None
+    footer_page_number: Optional[bool] = None
+    footer_text: Optional[str] = None
+
+
+class DocxExportRequest(BaseModel):
+    """Word 导出：版本、导出后是否直接打开。"""
+
+    version: Optional[int] = None
+    open_after: bool = False
+
+
+class ScheduleJobRequest(BaseModel):
+    """定时采集任务：新建/更新（更新时只改传进来的字段）。"""
+
+    name: Optional[str] = None
+    enabled: Optional[bool] = None
+    time: Optional[str] = None
+    weekdays: Optional[Any] = None
+    keywords: Optional[Any] = None
+    platforms: Optional[Any] = None
+    max_notes: Optional[int] = None
+    comments: Optional[bool] = None
+    max_comments: Optional[int] = None
+    make_report: Optional[bool] = None
+    report_days: Optional[int] = None
+
+
 # ---------------------------------------------------------------------------
 # 小工具
 # ---------------------------------------------------------------------------
@@ -128,6 +196,25 @@ _DEFAULT_HTTP_CODES = {
     500: "INTERNAL",
     503: "SERVICE_UNAVAILABLE",
 }
+
+
+def _share_error_html(message: str) -> str:
+    """分享链接失效时给收链接的人看的一张简单页面（不带任何本地信息）。"""
+    safe = html.escape(str(message or "链接不可用"))
+    return f"""<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>链接不可用 · 舆见</title>
+<style>
+  body {{ margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center;
+         background:#eef2f1; color:#1f2329;
+         font-family:"PingFang SC","Microsoft YaHei","Hiragino Sans GB",sans-serif; }}
+  .card {{ background:#fff; border:1px solid #dde3e2; border-radius:14px; padding:36px 40px;
+          max-width:420px; box-shadow:0 1px 2px rgba(16,24,40,.04); text-align:center; }}
+  h1 {{ font-size:17px; margin:0 0 10px; }}
+  p {{ margin:0; color:#6b7280; font-size:13px; line-height:1.7; }}
+</style></head>
+<body><div class="card"><h1>这个链接现在打不开</h1><p>{safe}</p></div></body></html>"""
 
 
 def _require_platform(platform: str) -> str:
@@ -243,11 +330,23 @@ def create_app(cfg: SidecarConfig, token: str) -> FastAPI:
     notify_service = NotifyService(cfg, state=service.state)
     bus.subscribe(notify_service.on_event)
     # 报告中心：数据包 → 用户配置的模型（未配置时本地模板降级）+ 本地报告任务队列
-    report_manager = ReportManager(cfg, llm=llm_service)
+    report_manager = ReportManager(cfg, llm=llm_service, state=service.state)
+    # 定时采集：进程内调度（托盘常驻时才有意义），注入采集/查询/报告三个回调避免 import 环
+    scheduler = ScheduleService(
+        service.state,
+        run_creator=service.create_run,
+        run_getter=service.get_run,
+        report_creator=report_manager.create_report,
+    )
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         notify_service.start()
+        # 定时采集：托盘常驻场景下进程活着才有触发机会；起不来也不该拖垮 sidecar
+        try:
+            scheduler.start()
+        except Exception:  # noqa: BLE001
+            log.exception("启动定时调度失败（忽略，其余功能正常）")
         log.info(
             "sidecar 就绪：data_dir=%s mc_root=%s python=%s engine=%s notify=%s reports=%s",
             cfg.data_dir,
@@ -285,6 +384,10 @@ def create_app(cfg: SidecarConfig, token: str) -> FastAPI:
         finally:
             # 先停事件消费/通知与报告后台线程，最后关业务服务（StateStore）
             bus.unsubscribe(notify_service.on_event)
+            try:
+                scheduler.stop()
+            except Exception:  # noqa: BLE001
+                log.exception("关闭定时调度失败")
             try:
                 notify_service.shutdown()
             except Exception:  # noqa: BLE001
@@ -496,6 +599,118 @@ def create_app(cfg: SidecarConfig, token: str) -> FastAPI:
     @app.get("/api/reports/keywords")
     def reports_keywords() -> Dict[str, Any]:
         return report_manager.available_keywords()
+
+    @app.post("/api/reports/sentiment-engine")
+    def set_sentiment_engine(payload: SentimentEngineRequest) -> Dict[str, Any]:
+        """设置情感分析引擎（auto / local / llm）。local = 本地词典，零成本离线。"""
+        return report_manager.set_sentiment_engine(payload.engine)
+
+    @app.post("/api/reports/sentiment-cache/clear")
+    def clear_sentiment_cache() -> Dict[str, Any]:
+        """清空情感缓存（换引擎 / 改词表后重新打标）。返回 {cleared, sentiment}。"""
+        return report_manager.clear_sentiment_cache()
+
+    # ---- 报告分享（只读链接，不需要 token）-----------------------------
+    @app.get("/s/{token}")
+    def open_share(token: str) -> HTMLResponse:
+        """公开只读页：token → 报告 HTML。链接过期/不存在给一张体面的错误页。"""
+        headers = {
+            "Cache-Control": "no-store, max-age=0",
+            "Referrer-Policy": "no-referrer",
+            "X-Content-Type-Options": "nosniff",
+        }
+        try:
+            payload = report_manager.resolve_share(token)
+        except ServiceError as exc:
+            return HTMLResponse(
+                content=_share_error_html(str(exc.message or "链接不可用")),
+                status_code=int(exc.status_code or 404),
+                headers=headers,
+            )
+        return HTMLResponse(content=str(payload.get("html") or ""), headers=headers)
+
+    @app.post("/api/reports/{report_id}/share")
+    def create_report_share(
+        report_id: str, request: Request, payload: Optional[ShareCreateRequest] = None
+    ) -> Dict[str, Any]:
+        body = payload.model_dump(exclude_none=True) if payload is not None else {}
+        # 没配对外地址时用请求自身的 Host（本机访问即 127.0.0.1:端口），如实标注 local_only
+        return report_manager.create_share(
+            report_id,
+            version=int(body.get("version") or 0),
+            base_url=str(request.base_url),
+            label=str(body.get("label") or ""),
+            ttl_days=body.get("ttl_days"),
+        )
+
+    @app.get("/api/reports/{report_id}/shares")
+    def list_report_shares(report_id: str) -> Dict[str, Any]:
+        return report_manager.list_shares(report_id)
+
+    @app.delete("/api/reports/shares/{token}")
+    def revoke_report_share(token: str) -> Dict[str, Any]:
+        return report_manager.revoke_share(token)
+
+    @app.get("/api/reports/share-settings")
+    def get_share_settings(request: Request) -> Dict[str, Any]:
+        return report_manager.share_info(str(request.base_url))
+
+    @app.put("/api/reports/share-settings")
+    def put_share_settings(payload: ShareSettingsRequest) -> Dict[str, Any]:
+        return report_manager.set_share_settings(payload.model_dump(exclude_none=True))
+
+    # ---- Word 导出 -----------------------------------------------------
+    @app.get("/api/reports/docx-style")
+    def get_docx_style() -> Dict[str, Any]:
+        return report_manager.docx_style_info()
+
+    @app.put("/api/reports/docx-style")
+    def put_docx_style(payload: DocxStyleRequest) -> Dict[str, Any]:
+        return report_manager.set_docx_style(payload.model_dump(exclude_none=True))
+
+    @app.post("/api/reports/{report_id}/docx")
+    def export_report_docx(
+        report_id: str, payload: Optional[DocxExportRequest] = None
+    ) -> Dict[str, Any]:
+        body = payload.model_dump(exclude_none=True) if payload is not None else {}
+        return report_manager.export_docx(
+            report_id,
+            version=body.get("version"),
+            open_after=bool(body.get("open_after")),
+        )
+
+    # ---- 定时采集 -------------------------------------------------------
+    @app.get("/api/schedules")
+    def list_schedules() -> Dict[str, Any]:
+        return scheduler.list_jobs()
+
+    @app.post("/api/schedules", status_code=201)
+    def create_schedule(payload: ScheduleJobRequest) -> Dict[str, Any]:
+        try:
+            return scheduler.create_job(payload.model_dump(exclude_none=True))
+        except ScheduleError as exc:
+            raise ServiceError("INVALID_PARAMS", str(exc), 400) from exc
+
+    @app.patch("/api/schedules/{job_id}")
+    def update_schedule(job_id: str, payload: ScheduleJobRequest) -> Dict[str, Any]:
+        try:
+            return scheduler.update_job(job_id, payload.model_dump(exclude_none=True))
+        except ScheduleError as exc:
+            raise ServiceError("INVALID_PARAMS", str(exc), 400) from exc
+
+    @app.delete("/api/schedules/{job_id}")
+    def delete_schedule(job_id: str) -> Dict[str, Any]:
+        try:
+            return scheduler.delete_job(job_id)
+        except ScheduleError as exc:
+            raise ServiceError("SCHEDULE_NOT_FOUND", str(exc), 404) from exc
+
+    @app.post("/api/schedules/{job_id}/run")
+    def run_schedule_now(job_id: str) -> Dict[str, Any]:
+        try:
+            return scheduler.run_now(job_id)
+        except ScheduleError as exc:
+            raise ServiceError("INVALID_PARAMS", str(exc), 400) from exc
 
     @app.get("/api/reports/capabilities")
     def reports_capabilities() -> Dict[str, Any]:

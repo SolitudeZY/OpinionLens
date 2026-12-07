@@ -141,6 +141,34 @@ def load_sentiment_cache(
         conn.close()
 
 
+def clear_sentiment_cache(app_db_path: str, *, model_prefix: str = "") -> int:
+    """清空情感缓存（切换分析引擎 / 更新词表后重新打标用）。
+
+    ``model_prefix`` 给定时只清该前缀的行（例如 ``local-lexicon``），留空则全清。
+    返回删除行数；库不存在或读取失败返回 0（不抛异常）。
+    """
+    if not app_db_path or not os.path.isfile(app_db_path):
+        return 0
+    try:
+        conn = connect_app_db(app_db_path, create=False)
+    except sqlite3.Error:
+        return 0
+    try:
+        if model_prefix:
+            cursor = conn.execute(
+                f"DELETE FROM {SENTIMENT_CACHE_TABLE} WHERE model LIKE ?",
+                (f"{model_prefix}%",),
+            )
+        else:
+            cursor = conn.execute(f"DELETE FROM {SENTIMENT_CACHE_TABLE}")
+        conn.commit()
+        return int(cursor.rowcount or 0)
+    except sqlite3.Error:
+        return 0
+    finally:
+        conn.close()
+
+
 def upsert_sentiments(app_db_path: str, entries: Iterable[Dict[str, Any]], *, model: str = "") -> int:
     """
     批量写入情感缓存；entries 字段：platform, kind, item_id, text_hash, sentiment, reason。
@@ -358,6 +386,7 @@ __all__ = [
     "SENTIMENT_CACHE_TABLE",
     "_sentiment_text",
     "analyze_dataset_sentiment",
+    "clear_sentiment_cache",
     "connect_app_db",
     "load_sentiment_cache",
     "normalize_sentiment_label",

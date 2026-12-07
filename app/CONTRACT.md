@@ -444,8 +444,49 @@ info/warn（error 穿透）；默认隐私模式 `minimal`（不含关键词原�
 报告中心使用默认 provider 生成叙述（`narrative` JSON）→ 本地 `app/report_pipeline` 渲染 HTML；
 无 provider/调用失败 → 本地模板降级（`degraded`），不会阻塞其它功能。
 
-### 7.4 多账号号池
+#### 7.3.1 情感分析引擎（本地词典 / 模型）
 
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/reports/config` | 追加 `sentiment:{engine,engine_options[{value,label}],effective,llm_configured,local{engine,version,available,sizes,total_words,negators,degree,noise},custom_words_path}` |
+| POST | `/api/reports/sentiment-engine` | `{engine:"auto"\|"local"\|"llm"}` → 同 `sentiment` 块；非法值 400 `INVALID_PARAMS` |
+
+- `auto`（默认）：配了默认 provider 就用模型打标，没配就用**本地词典**——不再出现「没配模型 → 全部 neutral → 风险恒为低」。
+- `local`：永远用本地词典（`app/sidecar/sentiment_local.py` + `sentiment_lexicon.py`），零成本、离线、不消耗 token；
+  `reason` 会写命中的词与权重（如「命中：差评 -1.5 / 退款 -1.0」），报告可解释。
+- `llm`：强制模型；未配置时**回退本地词典**并记 warning，不把报告退化成空结论。
+- 自定义词：`<data-dir>/sentiment_words.txt`，每行 `词 权重`（正数=正面，负数=负面），按 mtime 热加载。
+- 报告任务 meta 追加 `sentiment_engine`（`local`/`llm`）与 `sentiment_model`（如 `local-lexicon@v1`）。
+
+#### 7.3.2 报告分享（只读链接）
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/s/{token}` | **公开页、不需要 token**：返回该报告版本的 HTML（`text/html`，`Cache-Control: no-store`）。失效/过期返回同款错误页（404/410），不区分原因避免探测 |
+| POST | `/api/reports/{report_id}/share` | `{version?,label?,ttl_days?}` → `{token,url,expires_at,expires_in_days,local_only}` |
+| GET | `/api/reports/{report_id}/shares` | `{report_id,shares:[{token,version,label,created_at,expires_at,expired}]}` |
+| DELETE | `/api/reports/shares/{token}` | 撤销（删行，立即失效） |
+| GET/PUT | `/api/reports/share-settings` | `{base_url,effective_base_url,custom_base_url,ttl_days,local_only}`；`base_url` 必须 `http(s)://`，空=只用本机地址 |
+
+- `url` 拼接规则：`(base_url or 请求自身 base_url)/s/{token}`。没配对外地址时 `local_only=true`，
+  UI 必须照实提示「链接只能在当前电脑打开」，不能假装能发给别人。
+- token = `secrets.token_urlsafe(18)`，存在 `app.db` 的 `report_shares`；有效期默认 7 天（1–90）。
+- 分享内容永远是**当时那一版**的 HTML 快照；报告后续修订不会改变已发出的链接。
+
+#### 7.3.3 Word 导出（.docx）
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/api/reports/{report_id}/docx` | `{version?,open_after?}` → `{ok,report_id,version,file_path,bytes,style}`；落盘 `<data-dir>/reports/<id>/v{n}.docx` |
+| GET/PUT | `/api/reports/docx-style` | `{style:{…},defaults:{…}}`；字段见 `app/sidecar/docx_writer.py` 的 `DocxStyle` |
+
+- 生成方式：`docx_writer.py`（零依赖手写 OOXML）+ `report_docx.py`（数据包/叙述 → 章节）。
+  **不引入 python-docx**，避免改打包链路。
+- 取数：`package.json`（统计）+ `narrative_v{n}.json`（AI 叙述，存在才用）；两者都在 `<data-dir>/reports/<id>/`。
+- 样式默认「宋体正文 + 黑体标题 + 近黑 1F2329」，**刻意不用 Word 主题蓝**；可调字体、字号、行距、页边距、
+  标题/正文颜色、首行缩进、表格边框、页脚页码与页脚文字。字号范围 7.5–36pt，颜色为 RRGGBB。
+
+### 7.4 多账号号池
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/api/accounts/pool?platform=` | `{accounts:[账号], total, default_strategy, limits, platform_min_interval_s, platforms}` |
@@ -486,6 +527,27 @@ is_default/quota:{day,runs,saved_items,day_runs_limit,day_items_limit,runs_remai
   `QUOTA_EXCEEDED 429`、`PROFILE_LAYOUT_CONFLICT 409`、`PROFILE_MIGRATE_FAILED 500`、`DELETE_FAILED 500`；
   旧 `/api/accounts/*` 并发冲突保持 `BUSY 409`。
 
+### 7.5 定时采集（进程内调度）
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/schedules` | `{jobs:[…], executing:"", now:ts}` |
+| POST | `/api/schedules` | `{time,weekdays,keywords,platforms,max_notes,comments,max_comments,make_report,report_days,name?,enabled?}` → 201 job |
+| PATCH | `/api/schedules/{job_id}` | 只改传进来的字段 |
+| DELETE | `/api/schedules/{job_id}` | 删除（不影响已采数据与已生成报告） |
+| POST | `/api/schedules/{job_id}/run` | 立即执行一次（不改既有下次计划） |
+
+job 字段：`job_id/name/enabled/time(HH:MM)/weekdays(0–6，0=周一)/keywords[]/platforms[]/max_notes/comments/
+max_comments/make_report/report_days/next_run_at/last_run_at/last_run_id/last_status/last_error/running`。
+
+- **调度在 sidecar 进程内**（`app/sidecar/scheduler.py`，20 秒一拍），不是 Windows 计划任务：
+  托盘常驻时 sidecar 本来就在跑，复用同一套采集编排与报告队列；应用退出则不触发。
+- 执行流程：创建采集 run → 轮询到终态（最长 3 小时）→ `make_report` 时按 `report_days` 生成报告
+  （窗口 = 今天往前 N 天）→ 回写 `last_status/last_error`。
+- **串行**：同一时刻只跑一个定时任务；手动采集正在跑时本轮跳过。
+- **错过不补**：过期超过 6 小时的任务直接顺延到下一次并记 `last_status="missed"`，避免开机时突然跑凌晨的任务。
+- 单次失败只影响该任务（`last_status="failed"`），调度线程自愈继续。
+
 ---
 
 ## 8. 事件总线（通知的输入）
@@ -508,8 +570,34 @@ sidecar 进程内 `app/sidecar/events.py` 的 `EventBus`：业务模块 `bus.pub
 
 `data` 约定：`run.*` 含 run_id/name/keywords_count/platforms_total/platforms_ok/platforms_failed/
 platforms_skipped/saved_items/duration_s/error/platform/account_id/account_alias；`report.*` 含
-report_id/version/title/error；`account.*` 含 account_id/account_alias/platform/status/message/run_id；
+report_id/version/title/error/**digest**；`account.*` 含 account_id/account_alias/platform/status/message/run_id；
 `login.need_manual` 含 login_id/platform/account_id/account_alias/kind/message。
+
+### 8.1 `report.*` 的 `digest`（通知＝报告摘要，而不是「已生成」状态播报）
+
+`digest` 由 `report_manager._build_report_digest()` 从数据包 `stats` 抽取，字段全部容错：
+
+```jsonc
+{
+  "title": "德科外企劳务派遣与外包用工舆情监测报告",
+  "window_start": "2026-11-30", "window_end": "2026-12-07",
+  "total_items": 3120, "contents": 313, "comments": 2807, "platforms": 5,
+  "negative_ratio": 0.124, "positive_ratio": 0.31,
+  "risk_level": "中", "risk_code": "medium",
+  "negative_events": 12, "negative_comments": 240,
+  "sentiment_usable": true, "sentiment_engine": "local",
+  "top_negative": {"title": "…", "platform": "xhs", "engagement": 12800}
+}
+```
+
+渲染规则（`notify_service.render_event`）：
+
+- 有 digest 时，通知**标题**直接带结论（`舆情报告 · 中风险 · 负面 12.4%`），正文依次是
+  窗口 → 声量（内容/评论拆分）→ 负面占比与风险 → 最热负面内容 → 情感引擎来源 → 「完整报告在报告中心」；
+- 隐私模式：`minimal`（默认）只出聚合数字与窗口，**不含**报告标题与内容标题；`standard`/`detailed` 追加
+  报告标题与一条内容标题（截断 42 字），仍永不含昵称、正文全文与本地路径；
+- `report.failed` 不渲染 digest，仍走「报告号 + 原因」；
+- 标题里的风险/负面占比为聚合值，任何模式都会给——这是「通知即报告」的核心。
 
 ---
 

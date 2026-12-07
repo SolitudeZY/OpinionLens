@@ -82,6 +82,13 @@ const fsapi = Object.freeze({
 
   /** @param {(progress:{step:string,label:string,percent?:number})=>void} handler @returns {() => void} 取消订阅 */
   onDataDirProgress: (handler) => subscribe('app:dataDirProgress', handler),
+
+  // ---- 后台常驻（开机自启到托盘，只跑 sidecar，不弹窗口） ------------------
+  /** @returns {Promise<{ok:boolean, openAtLogin:boolean, packaged:boolean}>} */
+  getAutoLaunch: () => ipcRenderer.invoke('app:getAutoLaunch'),
+
+  /** @param {{enabled:boolean}} payload @returns {Promise<{ok:boolean, openAtLogin:boolean, packaged:boolean, error?:string}>} */
+  setAutoLaunch: (payload) => ipcRenderer.invoke('app:setAutoLaunch', payload || {}),
 });
 
 contextBridge.exposeInMainWorld('fsapi', fsapi);

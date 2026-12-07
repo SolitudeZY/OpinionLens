@@ -441,6 +441,27 @@ def _find_event(events: List[Dict[str, Any]], event_type: str, dedupe_key: str) 
     return None
 
 
+def _find_event_wait(
+    events: List[Dict[str, Any]],
+    event_type: str,
+    dedupe_key: str,
+    timeout: float = 3.0,
+    interval: float = 0.02,
+) -> Optional[Dict[str, Any]]:
+    """等事件出现（最多 timeout 秒）。
+
+    报告终态是「先写状态、紧接着发事件」两步，测试若是轮询到终态就立刻查事件，
+    在机器负载高时会读到「状态 failed 但事件还没落到列表里」——这是测试侧的竞态，
+    不是产品没发事件。这里给一个很短的等待窗口，避免 CI 上偶发失败。
+    """
+    deadline = time.monotonic() + max(0.0, timeout)
+    while True:
+        found = _find_event(events, event_type, dedupe_key)
+        if found is not None or time.monotonic() >= deadline:
+            return found
+        time.sleep(interval)
+
+
 # ---------------------------------------------------------------------------
 # U1：模型列表 / 未保存凭据探测
 # ---------------------------------------------------------------------------
@@ -1446,7 +1467,7 @@ def test_report_integration(check: Checker, server: FakeLLMServer, tmp_dir: Path
             == "2026-11-01",
             json.dumps(server.narrative_requests[-1] if server.narrative_requests else {}, ensure_ascii=False)[:500],
         )
-        finished_event = _find_event(events, "report.finished", f"report:{report_id}:v1:finished")
+        finished_event = _find_event_wait(events, "report.finished", f"report:{report_id}:v1:finished")
         check.check(
             "发布 report.finished 事件（dedupe_key=report:<id>:v1:finished）",
             finished_event is not None
@@ -1478,7 +1499,7 @@ def test_report_integration(check: Checker, server: FakeLLMServer, tmp_dir: Path
             and "把下周建议写得更具体一些" in v2_html,
             json.dumps(last_payload, ensure_ascii=False)[:400],
         )
-        finished_v2 = _find_event(
+        finished_v2 = _find_event_wait(
             events, "report.finished", f"report:{report_id}:v2:finished"
         )
         check.check("修订完成发布 report.finished(v2)", finished_v2 is not None)
@@ -1495,7 +1516,7 @@ def test_report_integration(check: Checker, server: FakeLLMServer, tmp_dir: Path
         failed_id = str(failed_created.get("report_id") or "")
         failed_final = _wait_report(manager, failed_id)
         fallback_reason = str(failed_final.get("ai_fallback_reason") or "")
-        degraded_event = _find_event(
+        degraded_event = _find_event_wait(
             events, "report.degraded", f"report:{failed_id}:v1:degraded"
         )
         check.check(
@@ -1611,14 +1632,22 @@ def test_report_integration(check: Checker, server: FakeLLMServer, tmp_dir: Path
             )
             nd_id = str(nd_created.get("report_id") or "")
             nd_final = _wait_report(no_data_manager, nd_id)
-            nd_event = _find_event(events, "report.failed", f"report:{nd_id}:failed")
+            nd_event = _find_event_wait(events, "report.failed", f"report:{nd_id}:failed")
             check.check(
                 "无数据 → failed（REPORT_NO_DATA）+ 发布 report.failed 事件",
                 nd_final.get("status") == STATUS_FAILED
                 and (nd_final.get("error") or {}).get("code") == "REPORT_NO_DATA"
                 and nd_event is not None
                 and (nd_event.get("data") or {}).get("error") == "REPORT_NO_DATA",
-                json.dumps(nd_final, ensure_ascii=False)[:600],
+                "status=%r code=%r event=%r ev_error=%r"
+                % (
+                    nd_final.get("status"),
+                    (nd_final.get("error") or {}).get("code"),
+                    nd_event is not None,
+                    (nd_event.get("data") or {}).get("error") if nd_event else None,
+                )
+                + " "
+                + json.dumps(nd_final, ensure_ascii=False)[:400],
             )
         finally:
             no_data_manager.shutdown()
@@ -1647,7 +1676,7 @@ def test_report_integration(check: Checker, server: FakeLLMServer, tmp_dir: Path
             cancel_id = str(cancel_created.get("report_id") or "")
             cancel_manager.cancel_report(cancel_id)
             cancel_final = _wait_report(cancel_manager, cancel_id)
-            cancel_event = _find_event(
+            cancel_event = _find_event_wait(
                 events, "report.cancelled", f"report:{cancel_id}:cancelled"
             )
             check.check(
@@ -1730,3 +1759,4 @@ def main() -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
+

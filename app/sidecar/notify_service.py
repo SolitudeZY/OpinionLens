@@ -199,6 +199,30 @@ def _fmt_duration(seconds: Any) -> str:
     return f"{total}s"
 
 
+def _fmt_count(value: Any) -> str:
+    """数字带千分位：31200 → 31,200。"""
+    return f"{_as_int(value, 0):,}"
+
+
+def _fmt_pct(ratio: Any) -> str:
+    """0.1234 → 12.3%；非数值返回空串（调用方据此决定要不要这一行）。"""
+    try:
+        number = float(ratio)
+    except (TypeError, ValueError):
+        return ""
+    if number < 0:
+        return ""
+    return f"{number * 100:.1f}%"
+
+
+def _fmt_compact(value: Any) -> str:
+    """互动量紧凑格式：12345 → 1.2 万。用于「最热负面内容」那一行。"""
+    number = _as_int(value, 0)
+    if number >= 10000:
+        return f"{number / 10000:.1f} 万"
+    return str(number)
+
+
 def _fmt_ts(ts: Any) -> str:
     try:
         stamp = float(ts)
@@ -334,7 +358,7 @@ def _render_event_impl(event: Dict[str, Any], privacy_mode: str) -> Dict[str, st
     label = EVENT_LABELS.get(event_type, "通知事件")
     title = f"{SEVERITY_ICONS.get(severity, '')}{label} · {BRAND}"
     lines: List[str] = []
-
+    has_digest = False
     if event_type in ("run.finished", "run.failed", "run.partial"):
         status_text = {
             "run.finished": "完成",
@@ -391,20 +415,88 @@ def _render_event_impl(event: Dict[str, Any], privacy_mode: str) -> Dict[str, st
             "report.failed": "失败",
         }.get(event_type, "更新")
         lines.append(f"状态：{status_text}")
-        report_id = _clip(data.get("report_id"), 48)
-        if report_id:
-            lines.append(f"报告号：{report_id}")
-        version = _as_int(data.get("version"), 0)
-        if version > 0:
-            lines.append(f"版本：v{version}")
-        if privacy in ("standard", "detailed"):
-            report_title = _clip(data.get("title"), 60)
-            if report_title:
-                lines.append(f"报告：{report_title}")
+        digest = as_dict(data.get("digest"))
+        if event_type != "report.failed" and digest:
+            has_digest = True
+            # 通知的价值是「报告说了什么」，所以优先渲染报告摘要，而不是报告号/版本号。
+            window_start = _clip(digest.get("window_start"), 10)
+            window_end = _clip(digest.get("window_end"), 10)
+            if window_start or window_end:
+                span = f"{window_start} ~ {window_end}" if window_start and window_end else (window_start or window_end)
+                platforms = _as_int(digest.get("platforms"), 0)
+                lines.append(f"窗口：{span}" + (f" · {platforms} 个平台" if platforms else ""))
+            if privacy in ("standard", "detailed"):
+                report_title = _clip(digest.get("title") or data.get("title"), 48)
+                if report_title:
+                    lines.append(f"报告：{report_title}")
+            total_items = _as_int(digest.get("total_items"), 0)
+            if total_items > 0:
+                contents = _as_int(digest.get("contents"), 0)
+                comments = _as_int(digest.get("comments"), 0)
+                if contents or comments:
+                    lines.append(
+                        f"声量：{_fmt_count(total_items)} 条（内容 {_fmt_count(contents)} · 评论 {_fmt_count(comments)}）"
+                    )
+                else:
+                    lines.append(f"声量：{_fmt_count(total_items)} 条")
+            negative_ratio = _fmt_pct(digest.get("negative_ratio"))
+            risk_level = _clip(digest.get("risk_level"), 4)
+            if negative_ratio:
+                parts = [f"负面 {negative_ratio}"]
+                if risk_level:
+                    parts.append(f"风险 {risk_level}")
+                negative_events = _as_int(digest.get("negative_events"), 0)
+                if negative_events > 0:
+                    parts.append(f"负面内容 {negative_events} 起")
+                lines.append("占比：" + " · ".join(parts))
+            elif risk_level:
+                lines.append(f"风险：{risk_level}")
+            top_negative = as_dict(digest.get("top_negative"))
+            if top_negative and privacy in ("standard", "detailed"):
+                headline = _clip(top_negative.get("title"), 42)
+                if headline:
+                    platform = _platform_label(top_negative.get("platform"))
+                    engagement = _as_int(top_negative.get("engagement"), 0)
+                    extra = []
+                    if platform:
+                        extra.append(platform)
+                    if engagement > 0:
+                        extra.append(f"互动 {_fmt_compact(engagement)}")
+                    lines.append(f"重点：「{headline}」" + (f"（{' · '.join(extra)}）" if extra else ""))
+            engine = _clip(digest.get("sentiment_engine"), 16)
+            if engine == "local":
+                lines.append("情感：本地词典（免费离线）")
+            elif engine == "llm":
+                lines.append("情感：模型分析")
+            # 标题也要说事：锁屏上直接能看到风险与负面占比，不用点开才知道是好消息还是坏消息
+            headline_parts = []
+            if risk_level:
+                headline_parts.append(f"{risk_level}风险")
+            if negative_ratio:
+                headline_parts.append(f"负面 {negative_ratio}")
+            if headline_parts:
+                title = (
+                    f"{SEVERITY_ICONS.get(severity, '')}"
+                    + "舆情报告 · "
+                    + " · ".join(headline_parts)
+                )
+        else:
+            report_id = _clip(data.get("report_id"), 48)
+            if report_id:
+                lines.append(f"报告号：{report_id}")
+            version = _as_int(data.get("version"), 0)
+            if version > 0:
+                lines.append(f"版本：v{version}")
+            if privacy in ("standard", "detailed"):
+                report_title = _clip(data.get("title"), 60)
+                if report_title:
+                    lines.append(f"报告：{report_title}")
         if event_type in ("report.degraded", "report.failed"):
             reason = _safe_reason(data.get("message") or data.get("error"))
             if reason:
                 lines.append(f"原因：{reason}")
+        if event_type != "report.failed" and digest:
+            lines.append("提示：完整报告在「舆见 → 报告中心」")
         duration = _as_int(data.get("duration_s"), 0)
         if duration > 0:
             lines.append(f"耗时：{_fmt_duration(duration)}")
@@ -460,7 +552,12 @@ def _render_event_impl(event: Dict[str, Any], privacy_mode: str) -> Dict[str, st
     timestamp = event.get("ts")
     lines.append(f"时间：{_fmt_ts(timestamp)}")
     lines.append("")
-    lines.append(f"—— 本消息由「{BRAND}」自动发送，仅含摘要，不含采集内容。")
+    if has_digest and privacy in ("standard", "detailed"):
+        lines.append(
+            f"—— 本消息由「{BRAND}」自动发送，为报告摘要（standard/detailed 模式下含一条内容标题），不含账号与登录信息。"
+        )
+    else:
+        lines.append(f"—— 本消息由「{BRAND}」自动发送，仅含摘要，不含采集内容。")
     return {"title": title, "body": "\n".join(lines)}
 
 

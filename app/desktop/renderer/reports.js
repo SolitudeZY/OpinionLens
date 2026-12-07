@@ -970,8 +970,11 @@
         (r.html_available
           ? '<div class="report-html-actions">' +
               '<button class="btn btn-sm btn-primary" data-act="open-report"' + (openEnabled ? '' : ' disabled') + ' title="' + (openEnabled ? '用系统默认浏览器打开本地 HTML 报告' : '本地服务未返回报告文件路径') + '">' + FS.icon('external') + '在浏览器打开</button>' +
+              '<button class="btn btn-sm btn-ghost" data-act="export-docx" title="导出为 Word 文档（排版可在导出设置里改）">' + FS.icon('download') + '导出 Word</button>' +
+              '<button class="btn btn-sm btn-ghost" data-act="share-report" title="生成只读链接，发给别人在浏览器看">' + FS.icon('globe') + '分享链接</button>' +
               (path ? '<button class="btn btn-sm btn-ghost" data-act="open-report-folder">' + FS.icon('folder') + '打开所在文件夹</button>' : '') +
               reviseButtonHtml(r) +
+              '<button class="btn btn-sm btn-quiet" data-act="docx-settings" title="Word 的字体、字号、颜色与页边距">' + FS.icon('settings') + 'Word 样式</button>' +
             '</div>'
           : '<div class="report-html-actions">' +
               reviseButtonHtml(r) +
@@ -1322,6 +1325,323 @@
     submitGenerate(payload);
   }
 
+  /* ------------------------------------------------------------ Word 导出 */
+  /** 导出当前报告为 .docx；样式取「Word 样式」里的设置，导出后直接交给系统默认程序打开。 */
+  function exportDocx() {
+    var report = state.report;
+    if (!report || !report.report_id) return;
+    if (report.status !== 'completed' && report.status !== 'degraded') {
+      FS.toast({ tone: 'info', title: '报告尚未完成', text: '请等待生成完成后再导出。' });
+      return;
+    }
+    FS.toast({ tone: 'info', title: '正在生成 Word…', duration: 1400 });
+    FS.api.exportReportDocx(report.report_id, { open_after: true }).then(function (res) {
+      var data = res || {};
+      FS.toast({
+        tone: 'success',
+        title: '已导出 Word',
+        text: (data.bytes ? Math.round(data.bytes / 1024) + ' KB · ' : '') + 'v' + (data.version || 1) +
+          (data.opened === false ? '（已保存，但没能自动打开，可在报告目录里找到）' : '')
+      });
+    }).catch(function (err) {
+      FS.toast({ tone: 'error', title: '导出 Word 失败', text: FS.ui.apiErrNote(err) });
+    });
+  }
+
+  /* ------------------------------------------------------------ 分享链接 */
+  var SHARE_TTL_HINT = '有效期一到，链接自动失效；也可以随时手动撤销。';
+
+  function shareRowHtml(item, baseUrl) {
+    var url = baseUrl.replace(/\/+$/, '') + '/s/' + item.token;
+    var expired = !!item.expired;
+    var expires = FS.fmtDateTime(item.expires_at * 1000);
+    return '<div class="share-row" data-token="' + FS.escape(item.token) + '">' +
+      '<div class="share-row-main">' +
+        '<code class="share-url" title="' + FS.escape(url) + '">' + FS.escape(url) + '</code>' +
+        '<span class="share-row-meta">' + (expired
+          ? FS.chip('已过期', 'warn')
+          : 'v' + FS.escape(String(item.version || 1)) + ' · 到期 ' + FS.escape(expires)) + '</span>' +
+      '</div>' +
+      '<div class="share-row-actions">' +
+        '<button class="btn btn-sm btn-ghost" data-share-copy="' + FS.escape(url) + '"' + (expired ? ' disabled' : '') + '>' + FS.icon('external') + '复制</button>' +
+        '<button class="btn btn-sm btn-danger-ghost" data-share-revoke="' + FS.escape(item.token) + '">' + FS.icon('trash') + '撤销</button>' +
+      '</div>' +
+    '</div>';
+  }
+
+  function openShareModal() {
+    var report = state.report;
+    if (!report || !report.report_id) return;
+    if (report.status !== 'completed' && report.status !== 'degraded') {
+      FS.toast({ tone: 'info', title: '报告尚未完成', text: '请等待生成完成后再分享。' });
+      return;
+    }
+    var handle = FS.modal({
+      title: '分享报告链接',
+      subtitle: '只读链接：打开的人只能看这份报告的 HTML，不能采集、不能改任何东西',
+      size: 'lg',
+      body: '<div class="form">' +
+        '<div id="share-local-warn" class="banner banner-warn" hidden>' +
+          '<span class="banner-icon">' + FS.icon('warn') + '</span>' +
+          '<div class="banner-body">还没填「对外地址」。不填的话，生成的链接<b>只能在这台电脑上打开</b>；' +
+          '要发给别人（或手机看），请填一个对方能访问到的地址，例如 Tailscale 的 <code>http://100.x.x.x:端口</code>。</div>' +
+        '</div>' +
+        '<div class="field"><label class="field-label" for="share-base-url">对外地址<span class="optional">可留空</span></label>' +
+          '<div class="input-with-action">' +
+            '<input class="input input-mono" id="share-base-url" type="text" spellcheck="false" placeholder="http://100.64.1.23:8765">' +
+            '<button type="button" class="btn btn-sm btn-ghost" id="share-save-url">' + FS.icon('check') + '保存</button>' +
+          '</div>' +
+          '<div class="field-hint" id="share-settings-hint"></div>' +
+        '</div>' +
+        '<div class="share-list" id="share-list"><div class="field-hint">加载中…</div></div>' +
+        '<div class="field-hint is-neg" data-share-error hidden></div>' +
+      '</div>',
+      footer: '<span class="foot-left">' + FS.escape(SHARE_TTL_HINT) + '</span>' +
+        '<button class="btn btn-ghost" data-share-close>关闭</button>' +
+        '<button class="btn btn-primary" id="share-create">' + FS.icon('globe') + '生成新链接</button>',
+      onMount: function (el, modalHandle) {
+        var urlInput = el.querySelector('#share-base-url');
+        var hintEl = el.querySelector('#share-settings-hint');
+        var listEl = el.querySelector('#share-list');
+        var warnEl = el.querySelector('#share-local-warn');
+        var errEl = el.querySelector('[data-share-error]');
+        var baseUrl = '';
+
+        function renderList(shares) {
+          if (!shares || !shares.length) {
+            listEl.innerHTML = '<div class="field-hint">还没有分享链接。点右下角「生成新链接」即可。</div>';
+            return;
+          }
+          listEl.innerHTML = shares.map(function (item) { return shareRowHtml(item, baseUrl); }).join('');
+        }
+
+        function loadShares() {
+          return FS.api.listReportShares(report.report_id).then(function (res) {
+            renderList((res && res.shares) || []);
+          }).catch(function () {
+            listEl.innerHTML = '<div class="field-hint is-neg">读取分享记录失败，可刷新重试。</div>';
+          });
+        }
+
+        function loadSettings() {
+          return FS.api.getShareSettings().then(function (info) {
+            var data = info || {};
+            baseUrl = data.effective_base_url || '';
+            urlInput.value = data.base_url || '';
+            warnEl.hidden = !data.local_only;
+            hintEl.textContent = data.local_only
+              ? '当前用本机地址生成链接（' + baseUrl + '），仅本机可访问。'
+              : '有效期 ' + (data.ttl_days || 7) + ' 天。';
+            return loadShares();
+          }).catch(function () {
+            hintEl.textContent = '读取分享设置失败（本地服务可能未就绪）。';
+          });
+        }
+
+        el.querySelector('[data-share-close]').addEventListener('click', modalHandle.close);
+
+        el.querySelector('#share-save-url').addEventListener('click', function () {
+          var value = String(urlInput.value || '').trim();
+          errEl.hidden = true;
+          FS.api.putShareSettings({ base_url: value }).then(function (info) {
+            FS.toast({ tone: 'success', title: value ? '对外地址已保存' : '已清空对外地址' });
+            return loadSettings();
+          }).catch(function (err) {
+            errEl.hidden = false;
+            errEl.textContent = FS.ui.apiErrNote(err);
+          });
+        });
+
+        el.querySelector('#share-create').addEventListener('click', function () {
+          var btn = el.querySelector('#share-create');
+          btn.disabled = true;
+          errEl.hidden = true;
+          FS.api.createReportShare(report.report_id, {}).then(function (res) {
+            var data = res || {};
+            if (data.url) FS.copyText(data.url);
+            FS.toast({
+              tone: 'success',
+              title: '链接已生成',
+              text: data.local_only ? '已复制到剪贴板（本机可访问）' : '已复制到剪贴板，可直接发给别人'
+            });
+            return loadShares();
+          }).catch(function (err) {
+            errEl.hidden = false;
+            errEl.textContent = FS.ui.apiErrNote(err);
+          }).finally(function () {
+            btn.disabled = false;
+          });
+        });
+
+        listEl.addEventListener('click', function (event) {
+          var copyBtn = event.target.closest('[data-share-copy]');
+          if (copyBtn) {
+            FS.copyText(copyBtn.getAttribute('data-share-copy'));
+            FS.toast({ tone: 'success', title: '链接已复制' });
+            return;
+          }
+          var revokeBtn = event.target.closest('[data-share-revoke]');
+          if (revokeBtn) {
+            var token = revokeBtn.getAttribute('data-share-revoke');
+            FS.confirm({
+              title: '撤销这条链接',
+              text: '撤销后这个链接立刻打不开，已经发出去的消息会失效。',
+              confirmText: '撤销',
+              danger: true,
+              onConfirm: function () {
+                FS.api.revokeReportShare(token).then(function () {
+                  FS.toast({ tone: 'success', title: '链接已撤销' });
+                  loadShares();
+                }).catch(function (err) {
+                  FS.toast({ tone: 'error', title: '撤销失败', text: FS.ui.apiErrNote(err) });
+                });
+              }
+            });
+          }
+        });
+
+        loadSettings();
+      }
+    });
+    return handle;
+  }
+
+  /* ------------------------------------------------------------ Word 样式 */
+  var DOCX_FONTS_CN = ['宋体', '黑体', '微软雅黑', '仿宋', '楷体', '思源宋体'];
+  var DOCX_FONTS_EN = ['Times New Roman', 'Arial', 'Calibri', 'Cambria', 'Georgia'];
+
+  function fontSelect(id, label, value, options) {
+    var list = options.slice();
+    if (list.indexOf(value) < 0) list.unshift(value);
+    return '<label class="docx-field"><span class="docx-label">' + FS.escape(label) + '</span>' +
+      '<select class="select input-sm" id="' + id + '">' +
+        list.map(function (name) {
+          return '<option value="' + FS.escape(name) + '"' + (name === value ? ' selected' : '') + '>' + FS.escape(name) + '</option>';
+        }).join('') +
+      '</select></label>';
+  }
+
+  function numField(id, label, value, min, max, step, unit) {
+    return '<label class="docx-field"><span class="docx-label">' + FS.escape(label) + '</span>' +
+      '<span class="docx-num"><input class="input input-sm" type="number" id="' + id + '" value="' + FS.escape(String(value)) +
+        '" min="' + min + '" max="' + max + '" step="' + step + '"><span class="docx-unit">' + FS.escape(unit) + '</span></span></label>';
+  }
+
+  function colorField(id, label, value) {
+    var hex = '#' + String(value || '333333').replace('#', '');
+    return '<label class="docx-field"><span class="docx-label">' + FS.escape(label) + '</span>' +
+      '<span class="docx-color"><input type="color" id="' + id + '" value="' + FS.escape(hex) + '">' +
+        '<code>' + FS.escape(hex.toUpperCase()) + '</code></span></label>';
+  }
+
+  function openDocxStyleModal() {
+    FS.api.getDocxStyle().then(function (res) {
+      var style = (res && res.style) || {};
+      var defaults = (res && res.defaults) || {};
+      var modal = FS.modal({
+        title: 'Word 导出样式',
+        subtitle: '只影响导出的 .docx，不改 HTML 报告；默认是「宋体正文 + 黑体标题 + 近黑」，不用 Word 主题蓝',
+        size: 'lg',
+        body: '<div class="form">' +
+          '<div class="docx-group-title">字体</div>' +
+          '<div class="docx-grid">' +
+            fontSelect('dx-body-font', '正文中文字体', style.body_font || '宋体', DOCX_FONTS_CN) +
+            fontSelect('dx-body-en', '正文西文字体', style.body_font_ascii || 'Times New Roman', DOCX_FONTS_EN) +
+            fontSelect('dx-h-font', '标题中文字体', style.heading_font || '黑体', DOCX_FONTS_CN) +
+            fontSelect('dx-h-en', '标题西文字体', style.heading_font_ascii || 'Arial', DOCX_FONTS_EN) +
+          '</div>' +
+          '<div class="docx-group-title">字号</div>' +
+          '<div class="docx-grid">' +
+            numField('dx-title-size', '文档标题', style.title_size || 22, 14, 36, 0.5, 'pt') +
+            numField('dx-h1-size', '一级标题', style.h1_size || 15, 10, 26, 0.5, 'pt') +
+            numField('dx-h2-size', '二级标题', style.h2_size || 12, 9, 20, 0.5, 'pt') +
+            numField('dx-body-size', '正文', style.body_size || 10.5, 7.5, 16, 0.5, 'pt') +
+            numField('dx-table-size', '表格', style.table_size || 9, 6.5, 12, 0.5, 'pt') +
+            numField('dx-line', '行距', style.line_spacing || 1.4, 1, 3, 0.05, '倍') +
+            numField('dx-margin', '页边距', style.margin_cm || 2.2, 1, 4, 0.1, 'cm') +
+          '</div>' +
+          '<div class="docx-group-title">颜色</div>' +
+          '<div class="docx-grid">' +
+            colorField('dx-h-color', '标题颜色', style.heading_color || '1F2329') +
+            colorField('dx-body-color', '正文颜色', style.body_color || '333333') +
+          '</div>' +
+          '<div class="docx-group-title">版式</div>' +
+          '<div class="docx-grid">' +
+            '<label class="docx-field docx-check"><input type="checkbox" id="dx-indent"' + (style.first_line_indent !== false ? ' checked' : '') + '><span>正文首行缩进 2 字符</span></label>' +
+            '<label class="docx-field docx-check"><input type="checkbox" id="dx-borders"' + (style.table_borders !== false ? ' checked' : '') + '><span>表格显示边框</span></label>' +
+            '<label class="docx-field docx-check"><input type="checkbox" id="dx-footer"' + (style.footer_page_number !== false ? ' checked' : '') + '><span>页脚显示页码</span></label>' +
+            '<label class="docx-field"><span class="docx-label">页脚文字</span>' +
+              '<input class="input input-sm" id="dx-footer-text" type="text" maxlength="40" value="' + FS.escape(style.footer_text || '') + '" placeholder="留空则只显示页码">' +
+            '</label>' +
+          '</div>' +
+          '<div class="field-hint is-neg" data-docx-error hidden></div>' +
+        '</div>',
+        footer: '<span class="foot-left">保存后对之后每次导出生效</span>' +
+          '<button class="btn btn-ghost" data-docx-reset>恢复默认</button>' +
+          '<button class="btn btn-ghost" data-docx-cancel>取消</button>' +
+          '<button class="btn btn-primary" data-docx-save>' + FS.icon('check') + '保存并导出</button>',
+        onMount: function (el, handle) {
+          var errEl = el.querySelector('[data-docx-error]');
+
+          function collect() {
+            function val(id) { var node = el.querySelector('#' + id); return node ? node.value : ''; }
+            function num(id) { var n = parseFloat(val(id)); return isFinite(n) ? n : undefined; }
+            function checked(id) { var node = el.querySelector('#' + id); return node ? !!node.checked : undefined; }
+            function color(id) { return String(val(id) || '').replace('#', '').toUpperCase(); }
+            return {
+              body_font: val('dx-body-font'),
+              body_font_ascii: val('dx-body-en'),
+              heading_font: val('dx-h-font'),
+              heading_font_ascii: val('dx-h-en'),
+              title_size: num('dx-title-size'),
+              h1_size: num('dx-h1-size'),
+              h2_size: num('dx-h2-size'),
+              body_size: num('dx-body-size'),
+              table_size: num('dx-table-size'),
+              line_spacing: num('dx-line'),
+              margin_cm: num('dx-margin'),
+              heading_color: color('dx-h-color'),
+              body_color: color('dx-body-color'),
+              first_line_indent: checked('dx-indent'),
+              table_borders: checked('dx-borders'),
+              footer_page_number: checked('dx-footer'),
+              footer_text: val('dx-footer-text')
+            };
+          }
+
+          el.querySelector('[data-docx-cancel]').addEventListener('click', handle.close);
+          el.querySelector('[data-docx-reset]').addEventListener('click', function () {
+            FS.api.putDocxStyle(defaults).then(function () {
+              FS.toast({ tone: 'success', title: '已恢复默认样式' });
+              handle.close();
+            }).catch(function (err) {
+              errEl.hidden = false;
+              errEl.textContent = FS.ui.apiErrNote(err);
+            });
+          });
+          el.querySelector('[data-docx-save]').addEventListener('click', function () {
+            var btn = el.querySelector('[data-docx-save]');
+            btn.disabled = true;
+            errEl.hidden = true;
+            FS.api.putDocxStyle(collect()).then(function () {
+              FS.toast({ tone: 'success', title: '样式已保存' });
+              handle.close();
+              exportDocx();
+            }).catch(function (err) {
+              errEl.hidden = false;
+              errEl.textContent = FS.ui.apiErrNote(err);
+            }).finally(function () {
+              btn.disabled = false;
+            });
+          });
+        }
+      });
+      return modal;
+    }).catch(function (err) {
+      FS.toast({ tone: 'error', title: '读取 Word 样式失败', text: FS.ui.apiErrNote(err) });
+    });
+  }
+
   function openReviseModal() {
     var report = state.report;
     if (!report || !report.report_id) return;
@@ -1495,6 +1815,9 @@
         if (state.report && state.report.file_path) FS.openFolder(state.report.file_path);
         break;
       case 'revise-report': openReviseModal(); break;
+      case 'export-docx': exportDocx(); break;
+      case 'share-report': openShareModal(); break;
+      case 'docx-settings': openDocxStyleModal(); break;
       case 'regenerate-report': if (state.report) regenerateFromReport(state.report); break;
       case 'retry-report': if (state.report) regenerateFromReport(state.report); break;
       case 'cancel-report': cancelReport(); break;

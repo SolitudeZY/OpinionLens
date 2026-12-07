@@ -34,6 +34,20 @@
   };
   var ADV_OPTION_KEYS = ['request_interval', 'concurrency', 'platform_parallel', 'sub_comments', 'start_page', 'xhs_sort', 'dy_publish_time', 'wb_search_type'];
   var ADV_STORAGE_KEY = 'fs.tasks.advanced.v1';
+  /* 采集量档位：表单里独立可见的「采集量」区块（参数仍写进 state.adv，提交字段不变）。
+     quick 与 DEFAULT_* 完全一致 → 默认选中「快速」，行为与旧版相同。 */
+  var VOLUME_PRESETS = {
+    quick: { label: '快速', max_notes: 15, comments: true, max_comments: 20, hint: '每个平台每个关键词采 15 条，每条内容最多 20 条评论：适合日常抽查' },
+    standard: { label: '标准', max_notes: 60, comments: true, max_comments: 20, hint: '每个平台每个关键词采 60 条，每条内容最多 20 条评论：覆盖面与耗时折中' },
+    deep: { label: '深度', max_notes: 200, comments: true, max_comments: 30, hint: '每个平台每个关键词采 200 条，每条内容最多 30 条评论：跑得久，注意平台风控' }
+  };
+  var VOLUME_ORDER = ['quick', 'standard', 'deep', 'custom'];
+  var VOLUME_KEYS = ['max_notes', 'comments', 'max_comments'];
+  /* 耗时估算系数（保守口径）：内容 1.2 秒/条、评论 0.5 秒/条，再乘 1.0–1.8 倍波动区间 */
+  var EST_NOTE_SEC = 1.2;
+  var EST_COMMENT_SEC = 0.5;
+  var EST_SPREAD = 1.8;
+  var EST_WARN_SECONDS = 2 * 60 * 60;
   /* 采集动态内容流：一次最多展示 30 条内容，每条内容附带最新 3 条评论 */
   var FEED_LIMIT = 30;
   var FEED_COMMENT_PREVIEW = 3;
@@ -70,6 +84,8 @@
       name: ''
     },
     advOpen: false,
+    /* 「采集量 · 自定义」面板是否展开：点档位收起、点「自定义」展开（只影响可见性，不落库） */
+    volumeCustomOpen: false,
     adv: loadAdvanced(),
     submitting: false,
     submitError: '',
@@ -312,6 +328,7 @@
           '</div>' +
           '<div class="field-hint" id="pf-hint"></div>' +
         '</div>' +
+        '<div class="field vol-field" id="vol-field"></div>' +
         '<div class="field">' +
           '<div class="field-label" id="acct-label"><span>账号策略</span><span class="optional" id="acct-mode-chip"></span></div>' +
           '<div class="account-policy" id="account-policy" role="group" aria-labelledby="acct-label" aria-describedby="acct-hint"></div>' +
@@ -328,7 +345,181 @@
       '</div>';
     renderPlatformChecks();
     renderAccountPolicy();
+    renderVolume();
     renderAdvanced();
+    updateFormState();
+  }
+
+  /* ------------------------------------------------------------ 采集量 */
+  /** 当前 state.adv 的组合命中的档位 key；都不命中返回 '' */
+  function volumeMatchKey() {
+    var a = state.adv;
+    var hit = '';
+    Object.keys(VOLUME_PRESETS).forEach(function (key) {
+      var p = VOLUME_PRESETS[key];
+      if (Number(a.max_notes) === p.max_notes && !!a.comments === p.comments && Number(a.max_comments) === p.max_comments) hit = key;
+    });
+    return hit;
+  }
+  /** 高亮的档位：点过「自定义」就停在自定义，否则按数值匹配（不匹配即自定义） */
+  function volumeActiveKey() {
+    if (state.volumeCustomOpen) return 'custom';
+    return volumeMatchKey() || 'custom';
+  }
+  function volumeHintText() {
+    var a = state.adv;
+    var match = volumeMatchKey();
+    var active = volumeActiveKey();
+    var head = active === 'custom' ? '自定义' : ('「' + VOLUME_PRESETS[match].label + '」');
+    var body = '每个平台每个关键词 ' + (Number(a.max_notes) || 0) + ' 条 · ' +
+      (a.comments ? ('抓评论，每条最多 ' + (Number(a.max_comments) || 0) + ' 条') : '不抓评论');
+    var tail = (active === 'custom' && match) ? '（当前数值与「' + VOLUME_PRESETS[match].label + '」档位相同）' : '';
+    return head + '：' + body + tail;
+  }
+  /** 保守耗时区间：内容 1.2 秒/条 + 评论 0.5 秒/条，按并发与平台数摊薄，再乘 1.0–1.8 */
+  function volumeEstimate() {
+    var a = state.adv;
+    var platforms = state.form.platforms.length;
+    var keywords = currentKeywords().length;
+    var perNote = Math.max(0, Number(a.max_notes) || 0);
+    var perComment = Math.max(0, Number(a.max_comments) || 0);
+    if (!platforms || !keywords) {
+      return { text: '选好平台和关键词后，这里会显示本次最多能采多少条内容、大概要跑多久。', cost: '', warn: false };
+    }
+    var contentCap = platforms * keywords * perNote;
+    var commentCap = a.comments ? contentCap * perComment : 0;
+    var conc = Math.max(1, Number(a.concurrency) || 1);
+    var parallel = Math.max(1, Number(a.platform_parallel) || 1);
+    var seconds = ((contentCap * EST_NOTE_SEC) + (commentCap * EST_COMMENT_SEC)) / conc / parallel;
+    var countText = platforms + ' 个平台 × ' + keywords + ' 个关键词 × 每个 ' + perNote + ' 条 → 最多 ' + contentCap + ' 条内容' +
+      (a.comments ? (' + 最多 ' + commentCap + ' 条评论') : '（不抓评论）');
+    var speedText = '条数越多耗时越长（当前单平台并发 ' + conc + '、同时 ' + parallel + ' 个平台）。';
+    var costText = '预估耗时' + volumeRangeText(seconds) + '（估算，实际受平台限流、验证码与网络影响）。';
+    var warn = perNote >= 100 || (seconds * EST_SPREAD) >= EST_WARN_SECONDS;
+    var head = warn ? '数据量大，注意平台风控与磁盘占用。' : '';
+    return { text: head + countText + '；' + speedText, cost: costText, warn: warn };
+  }
+  /** 「开始采集」按钮下方的摘要：一眼看到本次最多采多少条 */
+  function volumeBriefText() {
+    var a = state.adv;
+    var platforms = state.form.platforms.length;
+    var keywords = currentKeywords().length;
+    if (!platforms || !keywords) return '';
+    var contentCap = platforms * keywords * (Number(a.max_notes) || 0);
+    var commentCap = a.comments ? contentCap * (Number(a.max_comments) || 0) : 0;
+    return '本次最多采 ' + contentCap + ' 条内容' + (a.comments ? (' + ' + commentCap + ' 条评论') : '（不抓评论）') + '；';
+  }
+  function volumeHoursText(min) {
+    var h = min / 60;
+    return String(h >= 10 ? Math.round(h) : (Math.round(h * 10) / 10));
+  }
+  function volumeRangeText(seconds) {
+    var low = Math.max(1, Math.round(seconds / 60));
+    var high = Math.max(low, Math.round((seconds * EST_SPREAD) / 60));
+    if (high < 60) return low === high ? ('约 ' + low + ' 分钟') : ('约 ' + low + '–' + high + ' 分钟');
+    var lowH = volumeHoursText(low);
+    var highH = volumeHoursText(high);
+    return lowH === highH ? ('约 ' + lowH + ' 小时') : ('约 ' + lowH + '–' + highH + ' 小时');
+  }
+  function volNumberField(key, label, min, max, step, hint, disabled) {
+    return '<label class="vol-item"><span class="vol-label">' + FS.escape(label) + '</span>' +
+      '<input class="input input-sm" type="number" data-adv="' + key + '" min="' + min + '" max="' + max + '" step="' + step + '"' +
+      (disabled ? ' disabled' : '') +
+      ' aria-label="' + FS.escape(label) + '" value="' + FS.escape(String(state.adv[key])) + '">' +
+      (hint ? '<span class="vol-unit">' + FS.escape(hint) + '</span>' : '') + '</label>';
+  }
+  function volCheckField(key, label, hint) {
+    return '<label class="vol-item vol-check"><input type="checkbox" data-adv="' + key + '"' + (state.adv[key] ? ' checked' : '') +
+      ' aria-label="' + FS.escape(label) + '">' +
+      '<span class="vol-label">' + FS.escape(label) + '</span>' + (hint ? '<span class="vol-unit">' + FS.escape(hint) + '</span>' : '') + '</label>';
+  }
+  function renderVolume(opts) {
+    var box = viewEl && viewEl.querySelector('#vol-field');
+    if (!box) return;
+    opts = opts || {};
+    var a = state.adv;
+    var active = volumeActiveKey();
+    var est = volumeEstimate();
+    box.innerHTML =
+      '<div class="field-label" id="vol-label"><span>采集量</span><span class="optional" id="vol-active">' +
+        FS.escape(active === 'custom' ? '自定义' : VOLUME_PRESETS[active].label) + '</span></div>' +
+      '<div class="vol-presets" role="group" aria-labelledby="vol-label" aria-describedby="vol-hint">' +
+        VOLUME_ORDER.map(function (key) {
+          var isCustom = key === 'custom';
+          var on = key === active;
+          var meta = isCustom ? '自己填条数与评论' : (VOLUME_PRESETS[key].max_notes + ' 条 · 评论 ' + VOLUME_PRESETS[key].max_comments);
+          var title = isCustom ? '手动填写每关键词条数、是否抓评论与评论上限' : VOLUME_PRESETS[key].hint;
+          return '<button type="button" class="vol-chip' + (on ? ' is-on' : '') + '" data-vol-preset="' + key + '" aria-pressed="' + (on ? 'true' : 'false') + '" title="' + FS.escape(title) + '">' +
+            '<span class="vol-chip-name">' + FS.escape(isCustom ? '自定义' : VOLUME_PRESETS[key].label) + '</span>' +
+            '<span class="vol-chip-meta">' + FS.escape(meta) + '</span>' +
+          '</button>';
+        }).join('') +
+      '</div>' +
+      '<div class="field-hint" id="vol-hint">' + FS.escape(volumeHintText()) + '</div>' +
+      (active === 'custom'
+        ? '<div class="vol-custom" id="vol-custom"><div class="vol-grid">' +
+            volNumberField('max_notes', '每关键词条数', 1, 1000, 1, '每个平台每个关键词最多采几条（1–1000）', false) +
+            volCheckField('comments', '抓取评论', '关掉只收正文，耗时明显缩短') +
+            volNumberField('max_comments', '评论上限', 0, 1000, 1, a.comments ? '每条内容最多抓几条评论' : '先勾上「抓取评论」', !a.comments) +
+          '</div></div>'
+        : '') +
+      '<div class="field-hint" id="vol-estimate">' + FS.escape(est.text) + '</div>' +
+      '<div class="field-hint" id="vol-estimate-cost">' + FS.escape(est.cost) + '</div>';
+    refreshVolumeEstimate();
+    if (opts.focus) {
+      var chip = box.querySelector('[data-vol-preset="' + opts.focus + '"]');
+      if (chip) chip.focus({ preventScroll: true });
+    }
+  }
+  function refreshVolumeEstimate() {
+    var box = viewEl && viewEl.querySelector('#vol-field');
+    if (!box) return;
+    var est = box.querySelector('#vol-estimate');
+    if (!est) return;
+    var info = volumeEstimate();
+    est.textContent = info.text;
+    est.classList.toggle('is-warn', !!info.warn);
+    var cost = box.querySelector('#vol-estimate-cost');
+    if (cost) {
+      cost.textContent = info.cost;
+      cost.classList.toggle('is-warn', !!info.warn);
+    }
+  }
+  /** 只刷高亮 / 说明 / 预估，不重建 DOM（数字框处于编辑中时不打断焦点） */
+  function refreshVolume() {
+    var box = viewEl && viewEl.querySelector('#vol-field');
+    if (!box) return;
+    var active = volumeActiveKey();
+    box.querySelectorAll('[data-vol-preset]').forEach(function (b) {
+      var on = b.getAttribute('data-vol-preset') === active;
+      b.classList.toggle('is-on', on);
+      b.setAttribute('aria-pressed', on ? 'true' : 'false');
+    });
+    var tag = box.querySelector('#vol-active');
+    if (tag) tag.textContent = active === 'custom' ? '自定义' : VOLUME_PRESETS[active].label;
+    var hint = box.querySelector('#vol-hint');
+    if (hint) hint.textContent = volumeHintText();
+    refreshVolumeEstimate();
+  }
+  function focusVolumeField(key) {
+    var el = viewEl && viewEl.querySelector('#vol-field [data-adv="' + key + '"]');
+    if (el && el.focus) el.focus({ preventScroll: true });
+  }
+  /** 点档位 = 一次性写入三个参数（仍走 state.adv / saveAdvanced），然后局部重渲染 */
+  function applyVolumePreset(key) {
+    if (key === 'custom') {
+      state.volumeCustomOpen = true;
+      renderVolume({ focus: 'custom' });
+      return;
+    }
+    var preset = VOLUME_PRESETS[key];
+    if (!preset) return;
+    state.adv.max_notes = preset.max_notes;
+    state.adv.comments = preset.comments;
+    state.adv.max_comments = preset.max_comments;
+    state.volumeCustomOpen = false;
+    saveAdvanced();
+    renderVolume({ focus: key });
     updateFormState();
   }
 
@@ -359,16 +550,18 @@
     return hit;
   }
   function advIsDefault() {
-    return Object.keys(ADV_DEFAULTS).every(function (k) { return state.adv[k] === ADV_DEFAULTS[k]; });
+    /* 只看折叠区自己的参数：采集量已搬到表单可见区块，不参与这里的「默认 / 已自定义」判定 */
+    return ADV_OPTION_KEYS.every(function (k) { return state.adv[k] === ADV_DEFAULTS[k]; });
   }
   function advSummary() {
     var a = state.adv;
     var preset = advPresetKey();
-    return [
-      '每关键词 ' + a.max_notes + ' 条',
-      a.comments ? ('评论 ≤ ' + a.max_comments + (a.sub_comments ? ' · 含楼中楼' : '')) : '不抓评论',
+    var parts = [
       (preset ? ADV_PRESETS[preset].label.replace('（默认）', '') : '自定义') + '：间隔 ' + a.request_interval + ' 秒 · 并发 ' + a.concurrency + ' · 同时 ' + a.platform_parallel + ' 个平台'
-    ].join('；');
+    ];
+    if (Number(a.start_page) > 1) parts.push('从第 ' + a.start_page + ' 页起');
+    if (a.comments && a.sub_comments) parts.push('含二级评论');
+    return parts.join('；');
   }
   function advNumberField(key, label, min, max, step, hint) {
     return '<label class="adv-item"><span class="adv-label">' + FS.escape(label) + '</span>' +
@@ -407,20 +600,18 @@
           }).join('') +
         '</div>' +
         '<div class="field-hint" id="adv-preset-hint">' + FS.escape(preset ? ADV_PRESETS[preset].hint : '自定义：间隔越小、并发越高越快，也越容易出现验证码或限流。') + '</div>' +
-        '<div class="adv-group-title">采集量</div>' +
-        '<div class="adv-grid">' +
-          advNumberField('max_notes', '每关键词条数', 1, 1000, 1, '快手固定只取首屏 20 条') +
-          advNumberField('start_page', '搜索起始页', 1, 50, 1) +
-          advCheckField('comments', '抓取评论') +
-          (a.comments ? advNumberField('max_comments', '每条评论上限', 0, 1000, 1) : '') +
-          (a.comments ? advCheckField('sub_comments', '抓二级评论', '楼中楼，较慢') : '') +
-        '</div>' +
         '<div class="adv-group-title">速度与风控</div>' +
         '<div class="adv-grid">' +
           advNumberField('request_interval', '请求间隔（秒）', 0.5, 30, 0.5, '每页 / 每条之间的等待') +
           advNumberField('concurrency', '单平台并发', 1, 5, 1, '同时抓详情 / 评论的条数') +
           advNumberField('platform_parallel', '同时采集平台数', 1, 7, 1, '不同平台、不同账号，互不影响风控') +
         '</div>' +
+        '<div class="adv-group-title">翻页与评论细节</div>' +
+        '<div class="adv-grid">' +
+          advNumberField('start_page', '搜索起始页', 1, 50, 1, '从搜索结果第几页开始抓') +
+          (a.comments ? advCheckField('sub_comments', '抓二级评论', '楼中楼，较慢') : '') +
+        '</div>' +
+        '<div class="field-hint">每关键词条数、是否抓评论、评论上限已移到上方「采集量」区块。</div>' +
         '<div class="adv-group-title">平台筛选</div>' +
         '<div class="adv-grid">' +
           advSelectField('xhs_sort', '小红书排序', [['general', '综合'], ['popularity_descending', '最热'], ['time_descending', '最新']]) +
@@ -453,6 +644,12 @@
     /* 勾选类会改变可见字段：整块重绘；数字输入 / 下拉只刷新摘要，避免打断焦点 */
     if (typeof def === 'boolean') renderAdvanced();
     else refreshAdvSummary();
+    /* 采集量控件：档位高亮 + 预估同步；「抓取评论」会改变可见字段，重绘后回焦 */
+    if (VOLUME_KEYS.indexOf(key) >= 0) {
+      if (typeof def === 'boolean') { renderVolume(); focusVolumeField(key); }
+      else refreshVolume();
+      updateFormState();
+    } else refreshVolumeEstimate();
   }
   function refreshAdvSummary() {
     var box = viewEl && viewEl.querySelector('#adv-field');
@@ -675,7 +872,7 @@
     else btn.innerHTML = FS.icon('play') + '开始采集';
     btn.disabled = reasons.length > 0;
     var hint = viewEl.querySelector('#form-hint');
-    if (hint) hint.textContent = reasons.length ? reasons.join('；') : '同一时间仅支持一个采集任务；任务开始后可在「最近任务」查看进度与采集动态。';
+    if (hint) hint.textContent = reasons.length ? reasons.join('；') : (volumeBriefText() + '同一时间仅支持一个采集任务；任务开始后可在「最近任务」查看进度与采集动态。');
     /* 字段级可访问性：把「为什么不能提交」映射到对应控件/分组 */
     var invalid = reasons.length > 0 && !state.submitting;
     var kwInput = viewEl.querySelector('#f-keyword-input');
@@ -684,6 +881,8 @@
     if (pfGroup) pfGroup.setAttribute('aria-invalid', invalid && !state.form.platforms.length ? 'true' : 'false');
     var acctGroup = viewEl.querySelector('#account-policy');
     if (acctGroup) acctGroup.setAttribute('aria-invalid', invalid && manualAccountsMissing().length > 0 ? 'true' : 'false');
+    /* 采集量的预估依赖「平台 × 关键词 × 条数」，平台/关键词一变就要同步 */
+    refreshVolume();
   }
 
   /* ------------------------------------------------------------ 任务列表 */
@@ -2385,8 +2584,10 @@
 
   /* ------------------------------------------------------------ 交互 */
   function onPageClick(e) {
-    var target = e.target.closest('[data-act], [data-run-id], [data-pf], [data-account-mode], [data-remove-keyword], [data-task-tab], [data-detail-tab], [data-log-filter], [data-adv-preset]');
+    var target = e.target.closest('[data-act], [data-run-id], [data-pf], [data-account-mode], [data-remove-keyword], [data-task-tab], [data-detail-tab], [data-log-filter], [data-adv-preset], [data-vol-preset]');
     if (!target) return;
+    var volPreset = target.getAttribute('data-vol-preset');
+    if (volPreset) { applyVolumePreset(volPreset); return; }
     var advPreset = target.getAttribute('data-adv-preset');
     if (advPreset) { applyAdvPreset(advPreset); return; }
     var accountMode = target.getAttribute('data-account-mode');
@@ -2447,9 +2648,11 @@
       case 'refresh-runs': loadRuns(false); loadAccounts(true); break;
       case 'toggle-adv': state.advOpen = !state.advOpen; renderAdvanced(); break;
       case 'reset-adv':
-        Object.keys(ADV_DEFAULTS).forEach(function (k) { state.adv[k] = ADV_DEFAULTS[k]; });
+        /* 只重置折叠区自己的参数：采集量有独立档位（「快速」= 默认值），不在这里动 */
+        ADV_OPTION_KEYS.forEach(function (k) { state.adv[k] = ADV_DEFAULTS[k]; });
         saveAdvanced();
         renderAdvanced();
+        refreshVolumeEstimate();
         break;
       case 'select-all': state.form.platforms = FS.PLATFORMS.map(function (p) { return p.id; }); renderPlatformChecks(); updateFormState(); break;
       case 'clear-all': state.form.platforms = []; renderPlatformChecks(); updateFormState(); break;

@@ -14,8 +14,9 @@
   var TABS = [
     { id: 'model', label: '模型 API', icon: 'server', sub: '报告叙述直连模型' },
     { id: 'notify', label: '通知推送', icon: 'bell', sub: 'SMTP / 微信 / Server酱 / Bark' },
+    { id: 'schedule', label: '定时采集', icon: 'clock', sub: '到点自动跑并出报告' },
     { id: 'pool', label: '账号池', icon: 'users', sub: '选号策略 / 限额 / 旧目录迁移' },
-    { id: 'about', label: '关于', icon: 'info', sub: '版本 / 数据目录 / 许可' }
+    { id: 'about', label: '关于', icon: 'info', sub: '版本 / 数据目录 / 常驻启动' }
   ];
 
   /** 契约 §2.1：9 类可订阅事件 */
@@ -67,7 +68,7 @@
   /* ------------------------------------------------------------ 状态 */
   var state = {
     tab: initialTab(),
-    llm: { providers: [], loaded: false, loading: false, error: '', unimplemented: false, testing: {}, testResults: {}, reportConfig: null },
+    llm: { providers: [], loaded: false, loading: false, error: '', unimplemented: false, testing: {}, testResults: {}, reportConfig: null, sentiment: null },
     notify: {
       config: null, rules: [], outbox: [], logs: [], loaded: false, loading: false,
       error: '', unimplemented: false, outboxError: '', saving: false,
@@ -77,6 +78,8 @@
       accounts: [], total: 0, loaded: false, loading: false, error: '', unimplemented: false,
       settings: { default_strategy: 'lru', platform_min_interval_s: 30, limits: { daily_runs: 20, daily_saved_items: 2000 } }
     },
+    schedule: { jobs: [], executing: '', loaded: false, loading: false, error: '', unimplemented: false },
+    autolaunch: { loaded: false, openAtLogin: false, packaged: false, saving: false, error: '' },
     update: {
       checking: false, result: null, error: '', downloading: false, progress: null,
       downloadedPath: '', downloadedSize: 0, checkedAt: '', dismissed: false,
@@ -174,6 +177,7 @@
   function panelHtml(tab) {
     if (tab === 'model') return modelPanelHtml();
     if (tab === 'notify') return notifyPanelHtml();
+    if (tab === 'schedule') return schedulePanelHtml();
     if (tab === 'pool') return poolPanelHtml();
     return aboutPanelHtml();
   }
@@ -241,8 +245,9 @@
   function ensureLoaded(tab, force) {
     if (tab === 'model') loadModel(force);
     else if (tab === 'notify') loadNotify(force);
+    else if (tab === 'schedule') loadSchedules(force);
     else if (tab === 'pool') loadPool(force);
-    else if (tab === 'about') loadUpdateState(force);
+    else if (tab === 'about') { loadUpdateState(force); loadAutoLaunch(false); }
   }
 
   /* ---------- 模型 API ---------- */
@@ -269,6 +274,14 @@
     st.loading = true;
     st.error = '';
     renderPanelIfActive('model');
+    // 报告配置里有情感分析引擎与本地词表概况，无论 provider 列表成功与否都要拿到
+    if (FS.api && FS.api.reportConfig) {
+      FS.api.reportConfig().then(function (cfg) {
+        st.reportConfig = cfg || null;
+        st.sentiment = (cfg && cfg.sentiment) || null;
+        renderPanelIfActive('model');
+      }).catch(function () {});
+    }
     if (!FS.api || !FS.api.llm) {
       st.loading = false;
       st.unimplemented = true;
@@ -330,8 +343,58 @@
       '</div>' +
     '</article>';
   }
-  function modelPanelHtml() {
-    var st = state.llm;
+  /**
+   * 情感分析引擎卡片：auto / local / llm。
+   * local = 本地词典（零成本、离线、能说出命中了哪些词），是「没配模型也给得出结论」的兜底。
+   */
+  function sentimentCardHtml(st) {
+    var info = st.sentiment;
+    if (!info) {
+      return '<section class="card"><div class="card-head"><div class="card-title">' + FS.icon('radar') +
+        '情感分析</div></div><div class="card-body tight">' + FS.ui.skeletonLines(2) + '</div></section>';
+    }
+    var options = Array.isArray(info.engine_options) && info.engine_options.length
+      ? info.engine_options
+      : [{ value: 'auto', label: '自动' }, { value: 'local', label: '本地词典' }, { value: 'llm', label: '模型分析' }];
+    var current = String(info.engine || 'auto');
+    var chips = options.map(function (o) {
+      var on = String(o.value) === current;
+      return '<button type="button" class="adv-preset' + (on ? ' is-on' : '') + '" ' +
+        'data-settings-act="set-sentiment-engine" data-engine="' + esc(o.value) + '" ' +
+        'aria-pressed="' + (on ? 'true' : 'false') + '">' + esc(o.label) + '</button>';
+    }).join('');
+    var local = info.local || {};
+    var sizes = local.sizes || {};
+    var effective = info.effective === 'llm' ? '模型分析' : '本地词典';
+    var lines = [];
+    lines.push('<p>当前生效：<b>' + esc(effective) + '</b>' +
+      (info.llm_configured ? '' : '（还没配置模型 API，所以走本地词典）') + '</p>');
+    if (info.effective !== 'llm') {
+      lines.push('<p>本地词典：正面 ' + esc(String(sizes.positive || 0)) + ' 词 · 负面 ' +
+        esc(String(sizes.negative || 0)) + ' 词 · 短语 ' + esc(String(sizes.phrase || 0)) + ' 条 · 否定词 ' +
+        esc(String(local.negators || 0)) + ' 个 · 程度副词 ' + esc(String(local.degree || 0)) +
+        ' 个。不联网、不消耗 token，报告里会注明命中了哪些词。</p>');
+      if (info.custom_words_path) {
+        lines.push('<p>行业词可自己补：在 <code>' + esc(info.custom_words_path) +
+          '</code> 里每行写 <code>词 权重</code>（正数=正面、负数=负面，如 <code>外包 -0.8</code>），下次生成报告即生效。</p>');
+      }
+    } else {
+      lines.push('<p>模型分析更准，但每批 50 条要调用一次模型；本地词典零成本，冲突时以模型结果为准（同一段文本命中缓存后不重复调用）。</p>');
+    }
+    return '<section class="card">' +
+      '<div class="card-head"><div class="card-title">' + FS.icon('radar') + '情感分析' +
+        '<span class="sub">决定报告里的「情感分布 / 风险等级」怎么算</span></div>' +
+        '<div class="card-tools">' +
+          '<button class="btn btn-sm btn-ghost" data-settings-act="clear-sentiment-cache">' + FS.icon('refresh') + '清空打标缓存</button>' +
+        '</div>' +
+      '</div>' +
+      '<div class="card-body">' +
+        '<div class="adv-presets" role="group" aria-label="情感分析引擎">' + chips + '</div>' +
+        '<div class="settings-hint-body" style="margin-top:10px">' + lines.join('') + '</div>' +
+      '</div></section>';
+  }
+
+  function modelPanelHtml() {    var st = state.llm;
     var body = '';
     if (st.unimplemented) {
       var rc = st.reportConfig;
@@ -366,6 +429,7 @@
       '</div>' +
       '<div class="card-body' + (st.providers.length ? '' : ' tight') + '">' + listHtml + '</div>' +
     '</section>';
+    body += sentimentCardHtml(st);
     body += '<section class="card settings-hint-card"><div class="card-head"><div class="card-title">' + FS.icon('shield') + '密钥与降级策略</div></div>' +
       '<div class="card-body settings-hint-body">' +
         '<p>API Key 只写入不读取：界面仅显示脱敏后的 <code>****后四位</code>，密钥由本地服务用 Windows DPAPI 加密保存，不写日志、不随导出/备份带走。</p>' +
@@ -781,6 +845,404 @@
     return '<div class="about-row"><span class="about-label">' + esc(label) + '</span>' +
       '<span class="about-value' + (mono ? ' mono' : '') + '">' + (value === undefined || value === null || value === '' ? '—' : esc(value)) + '</span></div>';
   }
+  /* ------------------------------------------------------------ 定时采集 */
+  var WEEKDAY_LABELS = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
+  var SCHEDULE_VOLUMES = [
+    { label: '快速 15 条', max_notes: 15, max_comments: 20 },
+    { label: '标准 60 条', max_notes: 60, max_comments: 20 },
+    { label: '深度 200 条', max_notes: 200, max_comments: 30 }
+  ];
+
+  function weekdaysText(days) {
+    var list = Array.isArray(days) ? days.slice().sort() : [];
+    if (list.length === 7) return '每天';
+    if (list.join(',') === '0,1,2,3,4') return '工作日';
+    if (list.join(',') === '5,6') return '周末';
+    if (!list.length) return '未设置';
+    return list.map(function (d) { return WEEKDAY_LABELS[d] || ('周' + d); }).join('、');
+  }
+
+  function scheduleSummaryText(job) {
+    var parts = [];
+    parts.push('每' + weekdaysText(job.weekdays) + ' ' + job.time);
+    parts.push((job.keywords || []).join(' / ') || '未设置关键词');
+    parts.push((job.platforms || []).length + ' 个平台');
+    parts.push('每关键词 ' + job.max_notes + ' 条' + (job.comments ? '（评论 ≤ ' + job.max_comments + '）' : '（不抓评论）'));
+    if (job.make_report) parts.push('跑完生成报告（近 ' + job.report_days + ' 天窗口）');
+    return parts.join(' · ');
+  }
+
+  function scheduleCardHtml(job) {
+    var running = job.running;
+    var statusChip = '';
+    if (running) statusChip = '<span class="chip chip-accent"><span class="spinner"></span>执行中</span>';
+    else if (job.last_status === 'done') statusChip = '<span class="chip chip-pos">' + FS.icon('check') + '上次成功</span>';
+    else if (job.last_status === 'failed') statusChip = '<span class="chip chip-neg">' + FS.icon('alert') + '上次失败</span>';
+    else if (job.last_status === 'missed') statusChip = '<span class="chip chip-warn">已跳过（错过太久）</span>';
+    else if (job.last_status === 'running') statusChip = '<span class="chip chip-muted">排队中</span>';
+    var nextText = job.enabled && job.next_run_at ? '下次 ' + FS.fmtDateTime(job.next_run_at * 1000) : '已暂停';
+    return '<article class="card schedule-card" data-job="' + esc(job.job_id) + '">' +
+      '<div class="card-head">' +
+        '<div class="card-title">' + FS.icon('clock') + esc(job.name || ('定时采集 ' + job.time)) +
+          (job.enabled ? '' : '<span class="chip chip-muted">已暂停</span>') + statusChip +
+        '</div>' +
+        '<div class="card-tools">' +
+          '<button class="btn btn-sm btn-ghost" data-schedule-act="run" data-job="' + esc(job.job_id) + '"' + (running ? ' disabled' : '') + '>' + FS.icon('play') + '立即执行</button>' +
+          '<button class="btn btn-sm btn-ghost" data-schedule-act="edit" data-job="' + esc(job.job_id) + '">' + FS.icon('edit') + '编辑</button>' +
+          '<button class="btn btn-sm btn-danger-ghost" data-schedule-act="delete" data-job="' + esc(job.job_id) + '">' + FS.icon('trash') + '删除</button>' +
+        '</div>' +
+      '</div>' +
+      '<div class="card-body">' +
+        '<div class="schedule-line">' + esc(scheduleSummaryText(job)) + '</div>' +
+        '<div class="schedule-meta">' +
+          '<span>' + esc(nextText) + '</span>' +
+          (job.last_run_at ? '<span>上次 ' + esc(FS.fmtDateTime(job.last_run_at * 1000)) + '</span>' : '') +
+          (job.enabled
+            ? '<button class="link-quiet" data-schedule-act="toggle" data-job="' + esc(job.job_id) + '">暂停</button>'
+            : '<button class="link-quiet" data-schedule-act="toggle" data-job="' + esc(job.job_id) + '">启用</button>') +
+        '</div>' +
+        (job.last_error ? '<div class="field-hint is-neg">' + esc(job.last_error) + '</div>' : '') +
+      '</div>' +
+    '</article>';
+  }
+
+  function schedulePanelHtml() {
+    var st = state.schedule;
+    var body = '';
+    if (st.unimplemented) {
+      body += FS.ui.bannerHtml('warn', 'warn', '定时采集接口不可用',
+        '本地服务未提供 <code>/api/schedules</code>，请确认版本一致后重试。');
+    }
+    if (st.error) body += FS.ui.bannerHtml('neg', 'alert', '读取定时任务失败', esc(st.error));
+    body += FS.ui.bannerHtml('info', 'info', '定时任务需要应用在后台常驻',
+      '到点触发靠本地服务在跑：把应用设成「开机自启到托盘」（见「关于」页）后，关掉窗口也能按时采集；' +
+      '应用完全退出时定时任务不会执行，错过超过 6 小时的任务会被跳过并顺延到下一次。');
+    if (st.loading && !st.jobs.length) {
+      body += '<div class="card"><div class="card-body tight">' + FS.ui.skeletonLines(3) + '</div></div>';
+    } else if (!st.jobs.length) {
+      body += emptyHtml('clock', '还没有定时任务',
+        '建一个「每天 09:00 采集关键词、跑完出报告」的任务，之后不用再手动点。',
+        '<button class="btn btn-sm btn-primary" data-schedule-act="add">' + FS.icon('plus') + '新建定时任务</button>');
+    } else {
+      body += st.jobs.map(scheduleCardHtml).join('');
+      body += '<div class="settings-actions actions-left"><button class="btn btn-primary" data-schedule-act="add">' +
+        FS.icon('plus') + '新建定时任务</button>' +
+        '<button class="btn btn-ghost" data-schedule-act="refresh">' + FS.icon('refresh') + '刷新</button></div>';
+    }
+    return '<div class="settings-stack">' + body + '</div>';
+  }
+
+  function loadSchedules(force) {
+    var st = state.schedule;
+    if (st.loading) return;
+    if (st.loaded && !force) return;
+    if (!FS.api || !FS.api.listSchedules) {
+      st.unimplemented = true;
+      st.loaded = true;
+      renderPanelIfActive('schedule');
+      return;
+    }
+    st.loading = true;
+    st.error = '';
+    renderPanelIfActive('schedule');
+    FS.api.listSchedules().then(function (data) {
+      st.jobs = pickList(data, ['jobs']).map(function (job) {
+        return {
+          job_id: String(job.job_id || ''),
+          name: job.name || '',
+          enabled: !!job.enabled,
+          time: job.time || '09:00',
+          weekdays: Array.isArray(job.weekdays) ? job.weekdays : [0, 1, 2, 3, 4, 5, 6],
+          keywords: Array.isArray(job.keywords) ? job.keywords : [],
+          platforms: Array.isArray(job.platforms) ? job.platforms : [],
+          max_notes: Number(job.max_notes || 60),
+          comments: !!job.comments,
+          max_comments: Number(job.max_comments || 20),
+          make_report: !!job.make_report,
+          report_days: Number(job.report_days || 1),
+          next_run_at: Number(job.next_run_at || 0),
+          last_run_at: Number(job.last_run_at || 0),
+          last_run_id: job.last_run_id || '',
+          last_status: job.last_status || '',
+          last_error: job.last_error || '',
+          running: !!job.running
+        };
+      });
+      st.executing = (data && data.executing) || '';
+      st.loaded = true;
+      st.unimplemented = false;
+    }).catch(function (err) {
+      if (isUnimplemented(err)) st.unimplemented = true;
+      else st.error = FS.errText(err, '读取定时任务失败');
+    }).finally(function () {
+      st.loading = false;
+      renderPanelIfActive('schedule');
+    });
+  }
+
+  function jobById(id) {
+    for (var i = 0; i < state.schedule.jobs.length; i += 1) {
+      if (state.schedule.jobs[i].job_id === id) return state.schedule.jobs[i];
+    }
+    return null;
+  }
+
+  function scheduleAction(act, jobId) {
+    if (act === 'add') { openScheduleModal(null); return; }
+    if (act === 'refresh') { state.schedule.loaded = false; loadSchedules(true); return; }
+    var job = jobById(jobId);
+    if (!job) return;
+    if (act === 'edit') { openScheduleModal(job); return; }
+    if (act === 'run') {
+      FS.api.runScheduleNow(job.job_id).then(function () {
+        FS.toast({ tone: 'success', title: '已开始执行', text: '采集会在后台跑，完成后可在「采集任务」页看进度。' });
+        state.schedule.loaded = false;
+        loadSchedules(true);
+      }).catch(function (err) {
+        FS.toast({ tone: 'error', title: '没能开始执行', text: FS.ui.apiErrNote(err) });
+      });
+      return;
+    }
+    if (act === 'toggle') {
+      FS.api.updateSchedule(job.job_id, { enabled: !job.enabled }).then(function () {
+        FS.toast({ tone: 'success', title: job.enabled ? '已暂停' : '已启用' });
+        state.schedule.loaded = false;
+        loadSchedules(true);
+      }).catch(function (err) {
+        FS.toast({ tone: 'error', title: '操作失败', text: FS.ui.apiErrNote(err) });
+      });
+      return;
+    }
+    if (act === 'delete') {
+      FS.confirm({
+        title: '删除定时任务',
+        text: '「' + (job.name || job.time) + '」之后不会再自动执行；已采集的数据与已生成的报告都保留。',
+        confirmText: '删除',
+        danger: true,
+        onConfirm: function () {
+          FS.api.deleteSchedule(job.job_id).then(function () {
+            FS.toast({ tone: 'success', title: '定时任务已删除' });
+            state.schedule.loaded = false;
+            loadSchedules(true);
+          }).catch(function (err) {
+            FS.toast({ tone: 'error', title: '删除失败', text: FS.ui.apiErrNote(err) });
+          });
+        }
+      });
+    }
+  }
+
+  function openScheduleModal(job) {
+    var editing = !!job;
+    var draft = job || {
+      name: '', enabled: true, time: '09:00', weekdays: [0, 1, 2, 3, 4],
+      keywords: [], platforms: ['xhs', 'dy'], max_notes: 60, comments: true,
+      max_comments: 20, make_report: true, report_days: 1
+    };
+    var platforms = (FS.PLATFORMS || []).map(function (p) { return { id: p.id, label: p.label }; });
+    var platformChips = platforms.map(function (p) {
+      var on = (draft.platforms || []).indexOf(p.id) >= 0;
+      return '<button type="button" class="vol-chip' + (on ? ' is-on' : '') + '" data-sched-platform="' + esc(p.id) + '" aria-pressed="' + (on ? 'true' : 'false') + '">' +
+        '<span class="vol-chip-name">' + esc(p.label) + '</span></button>';
+    }).join('');
+    var weekdayChips = WEEKDAY_LABELS.map(function (label, index) {
+      var on = (draft.weekdays || []).indexOf(index) >= 0;
+      return '<button type="button" class="sched-day' + (on ? ' is-on' : '') + '" data-sched-day="' + index + '" aria-pressed="' + (on ? 'true' : 'false') + '">' + label + '</button>';
+    }).join('');
+    var volumeOptions = SCHEDULE_VOLUMES.map(function (v) {
+      var selected = Number(draft.max_notes) === v.max_notes;
+      return '<option value="' + v.max_notes + '"' + (selected ? ' selected' : '') + '>' + esc(v.label) + '</option>';
+    }).join('') + '<option value="-1"' + (SCHEDULE_VOLUMES.every(function (v) { return Number(draft.max_notes) !== v.max_notes; }) ? ' selected' : '') + '>自定义</option>';
+
+    var modal = FS.modal({
+      title: editing ? '编辑定时任务' : '新建定时任务',
+      subtitle: '到点自动采集一次；可选跑完立刻生成报告（报告完成会按「通知推送」里的规则发送）',
+      size: 'lg',
+      body: '<div class="form">' +
+        '<div class="field"><label class="field-label" for="sched-name">任务名称<span class="optional">可选</span></label>' +
+          '<input class="input" id="sched-name" type="text" maxlength="40" value="' + esc(draft.name || '') + '" placeholder="例如：每天上午品牌巡检"></div>' +
+        '<div class="sched-row">' +
+          '<div class="field"><label class="field-label" for="sched-time">时间</label>' +
+            '<input class="input" id="sched-time" type="time" value="' + esc(draft.time || '09:00') + '"></div>' +
+          '<div class="field"><label class="field-label">重复</label><div class="sched-days" id="sched-days">' + weekdayChips +
+            '<button type="button" class="link-quiet" data-sched-quick="weekday">工作日</button>' +
+            '<button type="button" class="link-quiet" data-sched-quick="all">每天</button></div></div>' +
+        '</div>' +
+        '<div class="field"><label class="field-label" for="sched-keywords">关键词<span class="optional">逗号分隔</span></label>' +
+          '<input class="input" id="sched-keywords" type="text" value="' + esc((draft.keywords || []).join(',')) + '" placeholder="德科外企,劳务派遣"></div>' +
+        '<div class="field"><label class="field-label">采集平台</label><div class="vol-presets" id="sched-platforms">' + platformChips + '</div></div>' +
+        '<div class="sched-row">' +
+          '<div class="field"><label class="field-label" for="sched-volume">每关键词条数</label>' +
+            '<select class="select" id="sched-volume">' + volumeOptions + '</select></div>' +
+          '<div class="field" id="sched-custom-notes-wrap" hidden><label class="field-label" for="sched-custom-notes">自定义条数</label>' +
+            '<input class="input" id="sched-custom-notes" type="number" min="1" max="1000" value="' + esc(String(draft.max_notes || 60)) + '"></div>' +
+          '<div class="field"><label class="field-label" for="sched-comments">每条评论上限</label>' +
+            '<input class="input" id="sched-comments" type="number" min="0" max="1000" value="' + esc(String(draft.max_comments || 20)) + '"></div>' +
+        '</div>' +
+        '<div class="field"><label class="docx-field docx-check"><input type="checkbox" id="sched-report"' + (draft.make_report ? ' checked' : '') + '><span>跑完自动生成报告</span></label>' +
+          '<div class="sched-row" id="sched-report-wrap"' + (draft.make_report ? '' : ' hidden') + '>' +
+            '<div class="field"><label class="field-label" for="sched-days">报告时间窗口</label>' +
+              '<select class="select" id="sched-days"><option value="1"' + (Number(draft.report_days) === 1 ? ' selected' : '') + '>最近 1 天</option>' +
+              '<option value="3"' + (Number(draft.report_days) === 3 ? ' selected' : '') + '>最近 3 天</option>' +
+              '<option value="7"' + (Number(draft.report_days) === 7 ? ' selected' : '') + '>最近 7 天</option></select></div>' +
+          '</div>' +
+          '<div class="field-hint">跑完出报告是「采集完成」之后自动触发的；如果模型 API 没配置，报告会用本地模板生成。</div>' +
+        '</div>' +
+        '<div class="field-hint is-neg" data-sched-error hidden></div>' +
+      '</div>',
+      footer: '<span class="foot-left">触发时间按本机时区计算</span>' +
+        '<button class="btn btn-ghost" data-sched-cancel>取消</button>' +
+        '<button class="btn btn-primary" data-sched-save>' + FS.icon('check') + (editing ? '保存' : '创建') + '</button>',
+      onMount: function (el, handle) {
+        var errEl = el.querySelector('[data-sched-error]');
+        var selectedPlatforms = (draft.platforms || []).slice();
+        var selectedDays = (draft.weekdays || []).slice();
+
+        el.querySelector('[data-sched-cancel]').addEventListener('click', handle.close);
+        el.querySelector('#sched-report').addEventListener('change', function () {
+          el.querySelector('#sched-report-wrap').hidden = !this.checked;
+        });
+        el.querySelector('#sched-volume').addEventListener('change', function () {
+          var custom = String(this.value) === '-1';
+          el.querySelector('#sched-custom-notes-wrap').hidden = !custom;
+          if (!custom) {
+            var hit = SCHEDULE_VOLUMES.filter(function (v) { return String(v.max_notes) === String(this.value); }, this)[0];
+            if (hit) el.querySelector('#sched-comments').value = String(hit.max_comments);
+          }
+        });
+        el.querySelector('#sched-platforms').addEventListener('click', function (event) {
+          var btn = event.target.closest('[data-sched-platform]');
+          if (!btn) return;
+          var id = btn.getAttribute('data-sched-platform');
+          var index = selectedPlatforms.indexOf(id);
+          if (index >= 0) selectedPlatforms.splice(index, 1);
+          else selectedPlatforms.push(id);
+          btn.classList.toggle('is-on', index < 0);
+          btn.setAttribute('aria-pressed', index < 0 ? 'true' : 'false');
+        });
+        el.querySelector('#sched-days').addEventListener('click', function (event) {
+          var quick = event.target.closest('[data-sched-quick]');
+          if (quick) {
+            selectedDays = quick.getAttribute('data-sched-quick') === 'all' ? [0, 1, 2, 3, 4, 5, 6] : [0, 1, 2, 3, 4];
+            syncDays();
+            return;
+          }
+          var btn = event.target.closest('[data-sched-day]');
+          if (!btn) return;
+          var day = Number(btn.getAttribute('data-sched-day'));
+          var at = selectedDays.indexOf(day);
+          if (at >= 0) selectedDays.splice(at, 1);
+          else selectedDays.push(day);
+          syncDays();
+        });
+        function syncDays() {
+          el.querySelectorAll('[data-sched-day]').forEach(function (node) {
+            var day = Number(node.getAttribute('data-sched-day'));
+            var on = selectedDays.indexOf(day) >= 0;
+            node.classList.toggle('is-on', on);
+            node.setAttribute('aria-pressed', on ? 'true' : 'false');
+          });
+        }
+
+        el.querySelector('[data-sched-save]').addEventListener('click', function () {
+          var btn = el.querySelector('[data-sched-save]');
+          var keywords = String(el.querySelector('#sched-keywords').value || '')
+            .split(/[,，\s]+/).map(function (k) { return k.trim(); }).filter(Boolean);
+          var volumeValue = Number(el.querySelector('#sched-volume').value);
+          var maxNotes = volumeValue === -1 ? Number(el.querySelector('#sched-custom-notes').value) : volumeValue;
+          if (!keywords.length) { errEl.hidden = false; errEl.textContent = '请填写至少一个关键词'; return; }
+          if (!selectedPlatforms.length) { errEl.hidden = false; errEl.textContent = '请至少选一个平台'; return; }
+          if (!selectedDays.length) { errEl.hidden = false; errEl.textContent = '请至少选一天'; return; }
+          if (!isFinite(maxNotes) || maxNotes < 1) { errEl.hidden = false; errEl.textContent = '条数需 ≥ 1'; return; }
+          var payload = {
+            name: String(el.querySelector('#sched-name').value || '').trim(),
+            time: String(el.querySelector('#sched-time').value || '09:00'),
+            weekdays: selectedDays.slice().sort(),
+            keywords: keywords,
+            platforms: selectedPlatforms.slice(),
+            max_notes: Math.round(maxNotes),
+            comments: Number(el.querySelector('#sched-comments').value) > 0,
+            max_comments: Math.max(0, Math.round(Number(el.querySelector('#sched-comments').value) || 0)),
+            make_report: el.querySelector('#sched-report').checked,
+            report_days: Number(el.querySelector('#sched-days').value) || 1,
+            enabled: true
+          };
+          if (editing) payload.enabled = !!job.enabled;
+          btn.disabled = true;
+          errEl.hidden = true;
+          var request = editing ? FS.api.updateSchedule(job.job_id, payload) : FS.api.createSchedule(payload);
+          request.then(function () {
+            FS.toast({ tone: 'success', title: editing ? '定时任务已保存' : '定时任务已创建' });
+            handle.close();
+            state.schedule.loaded = false;
+            loadSchedules(true);
+          }).catch(function (err) {
+            errEl.hidden = false;
+            errEl.textContent = FS.ui.apiErrNote(err);
+          }).finally(function () {
+            btn.disabled = false;
+          });
+        });
+      }
+    });
+    return modal;
+  }
+
+  /* ------------------------------------------------------------ 开机自启 */
+  function loadAutoLaunch(force) {
+    var st = state.autolaunch;
+    if (st.loaded && !force) return;
+    if (!window.fsapi || !window.fsapi.getAutoLaunch) { st.loaded = true; return; }
+    window.fsapi.getAutoLaunch().then(function (res) {
+      var data = res || {};
+      st.openAtLogin = !!data.openAtLogin;
+      st.packaged = !!data.packaged;
+      st.loaded = true;
+      renderPanelIfActive('about');
+    }).catch(function () { st.loaded = true; });
+  }
+
+  function setAutoLaunch(enabled) {
+    var st = state.autolaunch;
+    if (!window.fsapi || !window.fsapi.setAutoLaunch || st.saving) return;
+    st.saving = true;
+    window.fsapi.setAutoLaunch({ enabled: !!enabled }).then(function (res) {
+      var data = res || {};
+      st.openAtLogin = !!data.openAtLogin;
+      st.packaged = !!data.packaged;
+      if (data.error) {
+        FS.toast({ tone: 'error', title: '设置开机自启失败', text: data.error });
+      } else {
+        FS.toast({
+          tone: 'success',
+          title: st.openAtLogin ? '已开启开机自启（静默到托盘）' : '已关闭开机自启',
+          text: st.openAtLogin ? '下次登录 Windows 时会自动在后台运行，不会弹窗口。' : ''
+        });
+      }
+    }).catch(function (err) {
+      FS.toast({ tone: 'error', title: '设置开机自启失败', text: FS.errText(err, '') });
+    }).finally(function () {
+      st.saving = false;
+      renderPanelIfActive('about');
+    });
+  }
+
+  function autoLaunchCardHtml() {
+    var st = state.autolaunch;
+    var checked = st.openAtLogin ? ' checked' : '';
+    return '<section class="card">' +
+      '<div class="card-head"><div class="card-title">' + FS.icon('play') + '启动与常驻' +
+        (st.openAtLogin ? '<span class="chip chip-pos">已开启</span>' : '') + '</div></div>' +
+      '<div class="card-body settings-hint-body">' +
+        '<label class="docx-field docx-check"><input type="checkbox" id="auto-launch-toggle"' + checked + (st.saving ? ' disabled' : '') + '>' +
+          '<span><b>开机自动启动（只跑后台服务，不弹窗口）</b></span></label>' +
+        '<p>开启后，登录 Windows 时应用会以托盘模式静默启动：右下角出现图标，本地服务在后台跑着，' +
+          '「定时采集」才能真正按点执行。点托盘图标可随时打开主界面。</p>' +
+        '<p>想立刻进后台：关掉主窗口不会停服务（托盘模式下）；要彻底退出请右键托盘图标 →「退出」。</p>' +
+        (st.packaged ? '' : '<p class="is-warn">当前是开发模式运行，开机自启项会指向 electron.exe，仅在安装版里生效。</p>') +
+      '</div></section>';
+  }
+
   function aboutPanelHtml() {
     var info = FS.info || {};
     var sys = FS.system || {};
@@ -814,6 +1276,7 @@
       '</div></div>' +
     '</section>';
     body += dataStoreCardHtml();
+    body += autoLaunchCardHtml();
     body += updateCardHtml();
     body += '<section class="card">' +
       '<div class="card-head"><div class="card-title">' + FS.icon('shield') + '开源协议与免责声明</div>' +
@@ -1633,6 +2096,36 @@
       loadModel(true);
     });
   }
+  function setSentimentEngine(engine) {
+    var value = String(engine || '').trim();
+    if (!value) return;
+    if (state.llm.sentiment && String(state.llm.sentiment.engine || '') === value) return;
+    FS.api.setSentimentEngine(value).then(function (info) {
+      state.llm.sentiment = info || null;
+      renderPanelIfActive('model');
+      FS.toast({ tone: 'success', title: '情感分析已切换', text: value === 'local' ? '之后生成的报告用本地词典，不消耗 token。' : '' });
+    }).catch(function (err) {
+      FS.toast({ tone: 'error', title: '切换情感分析失败', text: FS.ui.apiErrNote(err) });
+    });
+  }
+  function clearSentimentCache() {
+    FS.confirm({
+      title: '清空情感打标缓存',
+      text: '缓存按文本哈希命中，不随分析引擎变化失效。清空后，下一份报告会把窗口内的文本重新打标（本地词典很快；用模型会按 50 条/批重新请求并产生费用）。',
+      confirmText: '清空',
+      danger: true,
+      onConfirm: function () {
+        FS.api.clearSentimentCache().then(function (res) {
+          var n = (res && res.cleared) || 0;
+          if (res && res.sentiment) state.llm.sentiment = res.sentiment;
+          renderPanelIfActive('model');
+          FS.toast({ tone: 'success', title: '已清空 ' + n + ' 条打标缓存', text: '下一份报告将重新分析情感。' });
+        }).catch(function (err) {
+          FS.toast({ tone: 'error', title: '清空缓存失败', text: FS.ui.apiErrNote(err) });
+        });
+      }
+    });
+  }
   function setDefaultProvider(id) {
     if (!id) return;
     FS.api.llm.setDefault(id).then(function () {
@@ -2440,6 +2933,11 @@
     if (!target || !target.closest) return;
     var tabBtn = target.closest('[data-settings-tab]');
     if (tabBtn) { switchTab(tabBtn.getAttribute('data-settings-tab')); return; }
+    var schedBtn = target.closest('[data-schedule-act]');
+    if (schedBtn) {
+      scheduleAction(schedBtn.getAttribute('data-schedule-act'), schedBtn.getAttribute('data-job') || '');
+      return;
+    }
     var btn = target.closest('[data-settings-act]');
     if (!btn) return;
     var act = btn.getAttribute('data-settings-act');
@@ -2450,6 +2948,8 @@
       case 'delete-provider': deleteProvider(id); break;
       case 'test-provider': testProvider(id); break;
       case 'default-provider': setDefaultProvider(id); break;
+      case 'set-sentiment-engine': setSentimentEngine(btn.getAttribute('data-engine') || ''); break;
+      case 'clear-sentiment-cache': clearSentimentCache(); break;
       case 'refresh-model': state.llm.loaded = false; loadModel(true); break;
       case 'add-channel': openChannelModal(null); break;
       case 'edit-channel': openChannelModal(channelById(id)); break;
@@ -2486,6 +2986,10 @@
   function onViewChange(e) {
     var t = e.target;
     if (!t || !t.hasAttribute) return;
+    if (t.id === 'auto-launch-toggle') {
+      setAutoLaunch(!!t.checked);
+      return;
+    }
     if (t.hasAttribute('data-auto-update')) {
       setAutoUpdate(!!t.checked);
       return;

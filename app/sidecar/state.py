@@ -197,6 +197,38 @@ CREATE TABLE IF NOT EXISTS llm_providers (
     created_at   INTEGER NOT NULL,
     updated_at   INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS report_shares (
+    token      TEXT PRIMARY KEY,
+    report_id  TEXT NOT NULL,
+    version    INTEGER NOT NULL DEFAULT 0,
+    label      TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_report_shares_report ON report_shares(report_id);
+
+CREATE TABLE IF NOT EXISTS schedule_jobs (
+    job_id       TEXT PRIMARY KEY,
+    name         TEXT NOT NULL DEFAULT '',
+    enabled      INTEGER NOT NULL DEFAULT 1,
+    time_hhmm    TEXT NOT NULL,
+    weekdays     TEXT NOT NULL DEFAULT '0,1,2,3,4,5,6',
+    keywords_json    TEXT NOT NULL DEFAULT '[]',
+    platforms_json   TEXT NOT NULL DEFAULT '[]',
+    max_notes    INTEGER NOT NULL DEFAULT 60,
+    comments     INTEGER NOT NULL DEFAULT 1,
+    max_comments INTEGER NOT NULL DEFAULT 20,
+    make_report  INTEGER NOT NULL DEFAULT 1,
+    report_days  INTEGER NOT NULL DEFAULT 1,
+    next_run_ts  INTEGER NOT NULL DEFAULT 0,
+    last_run_ts  INTEGER NOT NULL DEFAULT 0,
+    last_run_id  TEXT NOT NULL DEFAULT '',
+    last_status  TEXT NOT NULL DEFAULT '',
+    last_error   TEXT NOT NULL DEFAULT '',
+    created_at   INTEGER NOT NULL,
+    updated_at   INTEGER NOT NULL
+);
 """
 
 # 平台执行状态（契约 §2.2 枚举）
