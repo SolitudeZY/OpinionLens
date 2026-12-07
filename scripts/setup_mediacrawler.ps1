@@ -25,13 +25,26 @@
 param(
     [string]$Ref = 'b059657a872614bc0cb887af801b753ff4587d12',
     [string]$RepoUrl = 'https://github.com/NanmiCoder/MediaCrawler.git',
+    # 上游已永久停更并删除全部历史代码，默认地址现在必然失败。CI 与离线环境用下面两个来源之一：
+    #   -ArchiveUrl <zip>：从任意可下载的源码压缩包安装（压缩包内可有单层顶层目录）
+    #   -FromLocal <dir> ：直接从本机已有的 MediaCrawler 目录复制（跳过 clone/checkout）
+    [string]$ArchiveUrl = '',
+    [string]$FromLocal = '',
     [string[]]$FallbackIndexes = @(
         'https://mirrors.aliyun.com/pypi/simple',
         'https://pypi.org/simple'
-    )
+    ),
+    # 只准备源码、不装依赖（排查「源码对不对」或离线准备环境时用）
+    [switch]$SkipSync
 )
 
 $ErrorActionPreference = 'Stop'
+
+# 环境变量兜底：CI 里不想改命令行时，用 MC_ARCHIVE_URL / MC_FROM_LOCAL / MC_REPO_URL / MC_REF
+if (-not $ArchiveUrl -and $env:MC_ARCHIVE_URL) { $ArchiveUrl = $env:MC_ARCHIVE_URL }
+if (-not $FromLocal -and $env:MC_FROM_LOCAL) { $FromLocal = $env:MC_FROM_LOCAL }
+if ($env:MC_REPO_URL) { $RepoUrl = $env:MC_REPO_URL }
+if ($env:MC_REF) { $Ref = $env:MC_REF }
 
 $project = Split-Path -Parent $PSScriptRoot
 $target  = Join-Path $project 'MediaCrawler'
@@ -39,21 +52,80 @@ $target  = Join-Path $project 'MediaCrawler'
 if (Test-Path $target) {
     throw "目录已存在：$target。如需重装，请先删除该目录（注意其中可能保存着登录态与采集数据）。"
 }
-if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
-    throw '未找到 git，请先安装 Git for Windows。'
-}
-if (-not (Get-Command uv -ErrorAction SilentlyContinue)) {
+if (-not $SkipSync -and -not (Get-Command uv -ErrorAction SilentlyContinue)) {
     throw '未找到 uv。请安装：winget install --id astral-sh.uv -e（或参考 https://docs.astral.sh/uv/）'
 }
 
-Write-Host "[1/3] 克隆 MediaCrawler（commit $Ref）..." -ForegroundColor Cyan
-git clone --no-checkout $RepoUrl $target
-if ($LASTEXITCODE -ne 0) { throw 'git clone 失败' }
+if ($FromLocal) {
+    # 离线/CI 场景：直接用现成目录，最省事也最稳（不联网、不受上游删库影响）
+    if (-not (Test-Path (Join-Path $FromLocal 'main.py'))) {
+        throw "FromLocal 目录里没有 main.py：$FromLocal"
+    }
+    Write-Host "[1/3] 从本地目录复制 MediaCrawler：$FromLocal" -ForegroundColor Cyan
+    New-Item -ItemType Directory -Force -Path $target | Out-Null
+    # 只复制源码与依赖清单，跳过 venv / 登录态 / 数据库 / 缓存
+    $exclude = @('.venv', 'browser_data', 'data', 'verification', 'webui', 'docs', '.git', '__pycache__')
+    & robocopy.exe $FromLocal $target /E /R:1 /W:1 /NFL /NDL /NJH /NJS /NP /XD @exclude /XF *.pyc *sqlite_media_crawler.db | Out-Null
+    if ($LASTEXITCODE -ge 8) { throw "robocopy 复制失败（exit $LASTEXITCODE）" }
+}
+elseif ($ArchiveUrl) {
+    Write-Host "[1/3] 下载源码压缩包：$ArchiveUrl" -ForegroundColor Cyan
+    $zip = Join-Path $env:TEMP ("mediacrawler-" + [guid]::NewGuid().ToString('N') + ".zip")
+    try {
+        Invoke-WebRequest -Uri $ArchiveUrl -OutFile $zip -UseBasicParsing -TimeoutSec 300
+    }
+    catch {
+        throw "下载失败：$ArchiveUrl —— $($_.Exception.Message)"
+    }
+    $extract = Join-Path $env:TEMP ("mediacrawler-" + [guid]::NewGuid().ToString('N'))
+    Expand-Archive -Path $zip -DestinationPath $extract -Force
+    # 兼容「压缩包里带一层顶层目录」与「直接就是源码根」两种打包方式
+    $root = $extract
+    if (-not (Test-Path (Join-Path $root 'main.py'))) {
+        $inner = Get-ChildItem -Path $extract -Directory | Select-Object -First 1
+        if ($inner -and (Test-Path (Join-Path $inner.FullName 'main.py'))) { $root = $inner.FullName }
+    }
+    if (-not (Test-Path (Join-Path $root 'main.py'))) {
+        throw "压缩包里找不到 main.py（解压到 $extract）"
+    }
+    Move-Item -Path $root -Destination $target
+    Remove-Item $zip, $extract -Recurse -Force -ErrorAction SilentlyContinue
+}
+else {
+    if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
+        throw '未找到 git，请先安装 Git for Windows。'
+    }
+    Write-Host "[1/3] 克隆 MediaCrawler（commit $Ref）..." -ForegroundColor Cyan
+    git clone --no-checkout $RepoUrl $target
+    if ($LASTEXITCODE -ne 0) { throw "git clone 失败：$RepoUrl" }
 
-git -C $target checkout $Ref
-if ($LASTEXITCODE -ne 0) { throw "git checkout $Ref 失败（上游可能已改写历史，请改用较新的 commit）" }
+    # 浅克隆/历史被改写时 checkout 会失败；显式把该 commit 抓下来再试一次
+    git -C $target checkout $Ref
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "  checkout $Ref 失败，尝试单独 fetch 该 commit..." -ForegroundColor Yellow
+        git -C $target fetch --depth 1 origin $Ref
+        if ($LASTEXITCODE -eq 0) { git -C $target checkout FETCH_HEAD }
+    }
+    if ($LASTEXITCODE -ne 0) {
+        Remove-Item $target -Recurse -Force -ErrorAction SilentlyContinue
+        throw @"
+git checkout $Ref 失败：$RepoUrl 里已经没有这个 commit。
+
+上游 NanmiCoder/MediaCrawler 已于 2026-12 永久停止维护并删除全部历史代码（仓库已 archived，默认分支 deprecated）。
+换一个来源即可，三选一：
+  1) 自己镜像的上游仓库：  .\scripts\setup_mediacrawler.ps1 -RepoUrl <你的镜像> -Ref <commit>
+  2) 源码压缩包：          .\scripts\setup_mediacrawler.ps1 -ArchiveUrl <zip 下载地址>
+  3) 已有目录直接复制：    .\scripts\setup_mediacrawler.ps1 -FromLocal D:\path\to\MediaCrawler
+（CI 可用仓库变量 MC_REPO_URL / MC_REF / MC_ARCHIVE_URL / MC_FROM_LOCAL 覆盖，无需改代码）
+"@
+    }
+}
 
 Write-Host '[2/3] uv sync 安装依赖（首次约 3-5 分钟）...' -ForegroundColor Cyan
+if ($SkipSync) {
+    Write-Host '  -SkipSync：跳过依赖安装' -ForegroundColor Yellow
+}
+else {
 Push-Location $target
 $usedIndex = '(上游默认索引)'
 try {
@@ -78,8 +150,15 @@ try {
 finally {
     Pop-Location
 }
+}
 
 Write-Host '[3/3] 校验环境...' -ForegroundColor Cyan
+if ($SkipSync) {
+    Write-Host '  -SkipSync：跳过 uv sync 与依赖校验，只准备了源码' -ForegroundColor Yellow
+    Write-Host ''
+    Write-Host "源码已就绪：$target"
+    exit 0
+}
 $python = Join-Path $target '.venv\Scripts\python.exe'
 if (-not (Test-Path $python)) {
     throw "未生成虚拟环境：$python"

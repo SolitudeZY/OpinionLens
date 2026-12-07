@@ -153,6 +153,14 @@ jobs:
       # ---------------------------------------------------------------------
       - name: Setup MediaCrawler (pinned upstream commit)
         shell: pwsh
+        # 上游 NanmiCoder/MediaCrawler 已停更并删除历史代码，默认 git 地址必然失败。
+        # 用仓库变量覆盖来源即可，无需改代码：
+        #   MC_ARCHIVE_URL  源码 zip（推荐：挂在自己的 Release 资产上）
+        #   MC_REPO_URL / MC_REF  自己镜像的仓库与 commit
+        env:
+          MC_ARCHIVE_URL: ${{ vars.MC_ARCHIVE_URL }}
+          MC_REPO_URL: ${{ vars.MC_REPO_URL }}
+          MC_REF: ${{ vars.MC_REF }}
         run: |
           $ok = $false
           for ($attempt = 1; $attempt -le 2; $attempt++) {
@@ -166,10 +174,17 @@ jobs:
             }
             if ($attempt -lt 2) { Start-Sleep -Seconds 30 }
           }
-          if (-not $ok) { throw '安装 MediaCrawler 失败（已重试 1 次）。多为 git clone 超时或 uv 索引不可达，见上方日志。' }
-          Write-Host '实际上游 commit：'
-          git -C MediaCrawler log -1 --pretty='%H %s'
-          git -C MediaCrawler rev-parse HEAD
+          if (-not $ok) {
+            throw '安装 MediaCrawler 失败。上游仓库已删除历史代码，请配置仓库变量 MC_ARCHIVE_URL（源码 zip）或 MC_REPO_URL + MC_REF（自建镜像），见上方日志。'
+          }
+          if (Test-Path MediaCrawler\.git) {
+            Write-Host '实际上游 commit：'
+            git -C MediaCrawler log -1 --pretty='%H %s'
+            git -C MediaCrawler rev-parse HEAD
+          } else {
+            Write-Host '来源：源码压缩包 / 本地目录（无 .git，跳过 commit 校验）'
+            Get-Content MediaCrawler\pyproject.toml -TotalCount 3 -ErrorAction SilentlyContinue
+          }
 
       # ---------------------------------------------------------------------
       # 6a. 便携 Python 基线：用 uv 管理的 3.11（build_pack_resources.ps1 默认

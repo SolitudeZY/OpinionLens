@@ -353,9 +353,26 @@ cd app\desktop; npm run start:no-sidecar
 
 **Q：为什么仓库里没有 `MediaCrawler/` 目录？**
 A：MediaCrawler 为第三方开源项目（非商业学习许可），本仓库不随附其源码。运行 `scripts/setup_mediacrawler.ps1`
-会**克隆固定 commit 到仓库根目录的 `MediaCrawler\`** 并执行 `uv sync` 生成 `.venv`；该路径被启动脚本与主进程
+会**把固定 commit 的源码放到仓库根目录的 `MediaCrawler\`** 并执行 `uv sync` 生成 `.venv`；该路径被启动脚本与主进程
 硬编码引用（同时是 sidecar 的 Python 运行时），因此**不能改名或挪位置**。升级/重装按脚本提示操作
 （重装前先删除该目录，注意其中可能有登录态）。
+
+> **2026-12 更新：上游 `NanmiCoder/MediaCrawler` 已永久停止维护并删除全部历史代码**（仓库 archived，
+> 默认分支改为 `deprecated`），原来的固定 commit 在公网上已经不存在，默认的 `git clone` 必然失败。
+> 脚本现在支持三种来源，任选其一：
+>
+> ```powershell
+> # 1) 自己的镜像仓库
+> .\scripts\setup_mediacrawler.ps1 -RepoUrl https://github.com/<you>/MediaCrawler.git -Ref <commit>
+> # 2) 源码压缩包（自己打包/托管，压缩包内可带一层顶层目录）
+> .\scripts\setup_mediacrawler.ps1 -ArchiveUrl https://example.com/mediacrawler-<commit>.zip
+> # 3) 直接复用本机已有的 MediaCrawler 目录（离线最省事）
+> .\scripts\setup_mediacrawler.ps1 -FromLocal D:\path\to\MediaCrawler
+> ```
+>
+> 加 `-SkipSync` 只准备源码不装依赖。CI 侧用仓库变量 `MC_ARCHIVE_URL` / `MC_REPO_URL` + `MC_REF` 覆盖，
+> 不需要改代码。
+
 
 **Q：AI 报告需要什么？需要付费吗？**
 A：报告统计与本地模板渲染完全离线可用，不需要任何外部服务。若需要 AI 叙述，可在「设置 → 模型 API」
