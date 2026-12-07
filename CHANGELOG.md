@@ -2,6 +2,22 @@
 
 本项目自开源基线 0.1.0 起按版本记录变更。
 
+## 0.8.1 · 2026-12-08（构建修复：MediaCrawler 改用私有快照仓库）
+
+**新增**
+- 构建修复：MediaCrawler 改用私有快照仓库（上游已删库）
+
+**详情**
+- 上游 `NanmiCoder/MediaCrawler` 于 2026-12 归档并删除全部历史代码，原固定 commit `b059657` 在公网已不存在，
+  0.8.0 的 Release 流水线因此失败。
+- 源码改由私有快照仓库 `SolitudeZY/MediaCrawler-source` 提供（非 fork，single commit `4510b60`，
+  内容等于上游 `b059657` 的源码树，另加 `SOURCE_NOTE.md` 记录来源与许可）。
+- CI 用只读部署密钥（`secrets.MC_DEPLOY_KEY`）拉取；`setup_mediacrawler.ps1` 新增
+  `-SshKeyPath` / `-ArchiveUrl` / `-FromLocal` / `-SkipSync`，并支持
+  `MC_ARCHIVE_URL` / `MC_REPO_URL` / `MC_REF` / `MC_SSH_KEY_PATH` 环境变量覆盖，无需改代码换源。
+- 应用功能与 0.8.0 一致，无行为变更。
+
+
 ## 0.8.0 · 2026-12-07（采集量可选 · 本地情感分析 · 通知即报告 · 分享链接 · Word 导出 · 定时采集与托盘常驻）
 
 三件事：**采集量能选、情感分析不再必须花钱、通知直接给报告结论**。

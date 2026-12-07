@@ -151,21 +151,53 @@ jobs:
       # 5. 采集引擎（不在仓库里：固定上游 commit + uv sync）
       #    失败重试一次；重试前清掉半成品目录（setup 脚本目录存在会直接抛错）
       # ---------------------------------------------------------------------
+      - name: Configure MediaCrawler source (private mirror key)
+        shell: pwsh
+        # 上游 NanmiCoder/MediaCrawler 已停更并删除历史代码，源码改从私有仓库
+        # SolitudeZY/MediaCrawler-source 拉取（部署密钥只读）。密钥不存在时跳过，
+        # 后面会退回 MC_ARCHIVE_URL / 默认 git 地址。
+        env:
+          MC_DEPLOY_KEY: ${{ secrets.MC_DEPLOY_KEY }}
+        run: |
+          if (-not $env:MC_DEPLOY_KEY) {
+            Write-Host '未配置 MC_DEPLOY_KEY，跳过（将退回 MC_ARCHIVE_URL 或默认 git 地址）'
+            exit 0
+          }
+          $keyPath = Join-Path $env:RUNNER_TEMP 'mc_deploy'
+          # 统一成 LF 并补结尾换行：CRLF 会让 OpenSSH 报 invalid format
+          $keyText = ($env:MC_DEPLOY_KEY -replace "`r`n", "`n").TrimEnd() + "`n"
+          Set-Content -Path $keyPath -Value $keyText -NoNewline -Encoding ascii
+          # Windows OpenSSH 要求私钥只有当前用户可读
+          icacls $keyPath /inheritance:r /grant:r "$($env:USERNAME):(R)" | Out-Null
+          "MC_SSH_KEY_PATH=$keyPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "部署密钥已就绪：$keyPath"
+
       - name: Setup MediaCrawler (pinned upstream commit)
         shell: pwsh
-        # 上游 NanmiCoder/MediaCrawler 已停更并删除历史代码，默认 git 地址必然失败。
-        # 用仓库变量覆盖来源即可，无需改代码：
-        #   MC_ARCHIVE_URL  源码 zip（推荐：挂在自己的 Release 资产上）
-        #   MC_REPO_URL / MC_REF  自己镜像的仓库与 commit
+        # 来源优先级：MC_ARCHIVE_URL > 部署密钥 + 私有仓库 > 默认 git 地址
+        # 仓库变量 MC_REPO_URL / MC_REF / MC_ARCHIVE_URL 可覆盖内置的私有仓库与 commit。
         env:
           MC_ARCHIVE_URL: ${{ vars.MC_ARCHIVE_URL }}
           MC_REPO_URL: ${{ vars.MC_REPO_URL }}
           MC_REF: ${{ vars.MC_REF }}
         run: |
+          $scriptArgs = @()
+          if ($env:MC_ARCHIVE_URL) {
+            Write-Host "来源：源码压缩包 $($env:MC_ARCHIVE_URL)"
+            $scriptArgs = @('-ArchiveUrl', $env:MC_ARCHIVE_URL)
+          }
+          else {
+            $repo = if ($env:MC_REPO_URL) { $env:MC_REPO_URL } else { 'git@github.com:SolitudeZY/MediaCrawler-source.git' }
+            $ref = if ($env:MC_REF) { $env:MC_REF } else { '4510b60ae2e50aecc68e44cb5227a429cfaf7f5c' }
+            Write-Host "来源：$repo @ $ref"
+            $scriptArgs = @('-RepoUrl', $repo, '-Ref', $ref)
+            if ($env:MC_SSH_KEY_PATH) { $scriptArgs += @('-SshKeyPath', $env:MC_SSH_KEY_PATH) }
+          }
+
           $ok = $false
           for ($attempt = 1; $attempt -le 2; $attempt++) {
             Write-Host "=== scripts/setup_mediacrawler.ps1（第 $attempt 次）==="
-            pwsh -NoProfile -File scripts/setup_mediacrawler.ps1
+            pwsh -NoProfile -File scripts/setup_mediacrawler.ps1 @scriptArgs
             if ($LASTEXITCODE -eq 0) { $ok = $true; break }
             Write-Host "!! setup_mediacrawler.ps1 失败（exit $LASTEXITCODE）"
             if (Test-Path -LiteralPath MediaCrawler) {
@@ -175,15 +207,14 @@ jobs:
             if ($attempt -lt 2) { Start-Sleep -Seconds 30 }
           }
           if (-not $ok) {
-            throw '安装 MediaCrawler 失败。上游仓库已删除历史代码，请配置仓库变量 MC_ARCHIVE_URL（源码 zip）或 MC_REPO_URL + MC_REF（自建镜像），见上方日志。'
+            throw '安装 MediaCrawler 失败。上游仓库已删除历史代码；请确认 secrets.MC_DEPLOY_KEY（私有仓库部署密钥）或仓库变量 MC_ARCHIVE_URL / MC_REPO_URL 可用，见上方日志。'
           }
           if (Test-Path MediaCrawler\.git) {
-            Write-Host '实际上游 commit：'
+            Write-Host '实际 commit：'
             git -C MediaCrawler log -1 --pretty='%H %s'
             git -C MediaCrawler rev-parse HEAD
           } else {
             Write-Host '来源：源码压缩包 / 本地目录（无 .git，跳过 commit 校验）'
-            Get-Content MediaCrawler\pyproject.toml -TotalCount 3 -ErrorAction SilentlyContinue
           }
 
       # ---------------------------------------------------------------------

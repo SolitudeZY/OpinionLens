@@ -13,7 +13,7 @@
 [![Release pipeline](https://github.com/SolitudeZY/OpinionLens/actions/workflows/release.yml/badge.svg)](https://github.com/SolitudeZY/OpinionLens/actions/workflows/release.yml)
 [![Electron](https://img.shields.io/badge/Electron-45-47848F?logo=electron&logoColor=white)](app/desktop/package.json)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](app/sidecar/README.md)
-[![Release](https://img.shields.io/badge/release-0.8.0-blue)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/release-0.8.1-blue)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 </div>
@@ -359,19 +359,24 @@ A：MediaCrawler 为第三方开源项目（非商业学习许可），本仓库
 
 > **2026-12 更新：上游 `NanmiCoder/MediaCrawler` 已永久停止维护并删除全部历史代码**（仓库 archived，
 > 默认分支改为 `deprecated`），原来的固定 commit 在公网上已经不存在，默认的 `git clone` 必然失败。
-> 脚本现在支持三种来源，任选其一：
+> 现在从**私有快照仓库**取源码：`SolitudeZY/MediaCrawler-source`（非 fork，pin `4510b60`，
+> 内含 `SOURCE_NOTE.md` 记录来源与 commit）。脚本支持四种来源：
 >
 > ```powershell
-> # 1) 自己的镜像仓库
+> # 1) 私有快照仓库（需要 SSH 部署密钥，CI 就是这么取的）
+> .\scripts\setup_mediacrawler.ps1 -RepoUrl git@github.com:SolitudeZY/MediaCrawler-source.git `
+>     -Ref 4510b60ae2e50aecc68e44cb5227a429cfaf7f5c -SshKeyPath C:\path\to\deploy_key
+> # 2) 自己的镜像仓库
 > .\scripts\setup_mediacrawler.ps1 -RepoUrl https://github.com/<you>/MediaCrawler.git -Ref <commit>
-> # 2) 源码压缩包（自己打包/托管，压缩包内可带一层顶层目录）
+> # 3) 源码压缩包（压缩包内可带一层顶层目录）
 > .\scripts\setup_mediacrawler.ps1 -ArchiveUrl https://example.com/mediacrawler-<commit>.zip
-> # 3) 直接复用本机已有的 MediaCrawler 目录（离线最省事）
+> # 4) 直接复用本机已有的 MediaCrawler 目录（离线最省事）
 > .\scripts\setup_mediacrawler.ps1 -FromLocal D:\path\to\MediaCrawler
 > ```
 >
-> 加 `-SkipSync` 只准备源码不装依赖。CI 侧用仓库变量 `MC_ARCHIVE_URL` / `MC_REPO_URL` + `MC_REF` 覆盖，
-> 不需要改代码。
+> 加 `-SkipSync` 只准备源码不装依赖。CI 侧：`secrets.MC_DEPLOY_KEY` 放只读部署密钥，
+> 仓库变量 `MC_ARCHIVE_URL` / `MC_REPO_URL` + `MC_REF` 可覆盖来源，都不需要改代码。
+
 
 
 **Q：AI 报告需要什么？需要付费吗？**

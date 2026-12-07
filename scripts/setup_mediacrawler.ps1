@@ -30,6 +30,8 @@ param(
     #   -FromLocal <dir> ：直接从本机已有的 MediaCrawler 目录复制（跳过 clone/checkout）
     [string]$ArchiveUrl = '',
     [string]$FromLocal = '',
+    # 私有仓库用 SSH 部署密钥拉取时，指向私钥文件（CI 里由 secret 落地成临时文件）
+    [string]$SshKeyPath = '',
     [string[]]$FallbackIndexes = @(
         'https://mirrors.aliyun.com/pypi/simple',
         'https://pypi.org/simple'
@@ -43,6 +45,7 @@ $ErrorActionPreference = 'Stop'
 # 环境变量兜底：CI 里不想改命令行时，用 MC_ARCHIVE_URL / MC_FROM_LOCAL / MC_REPO_URL / MC_REF
 if (-not $ArchiveUrl -and $env:MC_ARCHIVE_URL) { $ArchiveUrl = $env:MC_ARCHIVE_URL }
 if (-not $FromLocal -and $env:MC_FROM_LOCAL) { $FromLocal = $env:MC_FROM_LOCAL }
+if (-not $SshKeyPath -and $env:MC_SSH_KEY_PATH) { $SshKeyPath = $env:MC_SSH_KEY_PATH }
 if ($env:MC_REPO_URL) { $RepoUrl = $env:MC_REPO_URL }
 if ($env:MC_REF) { $Ref = $env:MC_REF }
 
@@ -95,15 +98,26 @@ else {
     if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
         throw '未找到 git，请先安装 Git for Windows。'
     }
-    Write-Host "[1/3] 克隆 MediaCrawler（commit $Ref）..." -ForegroundColor Cyan
-    git clone --no-checkout $RepoUrl $target
+    Write-Host "[1/3] 克隆 MediaCrawler（$RepoUrl @ $Ref）..." -ForegroundColor Cyan
+    # 私有仓库（git@github.com:...）用部署密钥：走 core.sshCommand 而不是把密钥写进 URL，
+    # 避免密钥落进 .git/config 或日志。注意路径必须用正斜杠——git 会把反斜杠当转义。
+    $gitExtra = @()
+    if ($SshKeyPath) {
+        if (-not (Test-Path $SshKeyPath)) { throw "SSH 私钥不存在：$SshKeyPath" }
+        $keyForSsh = (Resolve-Path $SshKeyPath).Path.Replace('\', '/')
+        $sshCmd = "ssh -i `"$keyForSsh`" -o StrictHostKeyChecking=accept-new -o IdentitiesOnly=yes -o BatchMode=yes"
+        $gitExtra = @('-c', "core.sshCommand=$sshCmd")
+        Write-Host "  使用 SSH 部署密钥：$keyForSsh" -ForegroundColor DarkGray
+    }
+
+    & git @gitExtra clone --no-checkout $RepoUrl $target
     if ($LASTEXITCODE -ne 0) { throw "git clone 失败：$RepoUrl" }
 
     # 浅克隆/历史被改写时 checkout 会失败；显式把该 commit 抓下来再试一次
-    git -C $target checkout $Ref
+    & git -C $target checkout $Ref
     if ($LASTEXITCODE -ne 0) {
         Write-Host "  checkout $Ref 失败，尝试单独 fetch 该 commit..." -ForegroundColor Yellow
-        git -C $target fetch --depth 1 origin $Ref
+        & git -C $target @gitExtra fetch --depth 1 origin $Ref
         if ($LASTEXITCODE -eq 0) { git -C $target checkout FETCH_HEAD }
     }
     if ($LASTEXITCODE -ne 0) {
