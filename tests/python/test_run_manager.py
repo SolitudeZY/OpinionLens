@@ -268,7 +268,14 @@ def test_happy_path() -> None:
         and run_events[0]["data"]["platforms_ok"] == 2,
         f"events={[e.get('type') for e in run_events]}",
     )
-    check("happy: 两个平台各起一次 backend", [p for p, _ in backend.started] == ["xhs", "dy"], str([p for p, _ in backend.started]))
+    # 平台是并发启动的（默认 platform_parallel=3），先后顺序由线程调度决定：
+    # 这里只断言「每个平台各起一次」，不要锁死顺序，否则 CI 上会偶发挂掉。
+    started_platforms = [p for p, _ in backend.started]
+    check(
+        "happy: 两个平台各起一次 backend",
+        sorted(started_platforms) == ["dy", "xhs"],
+        str(started_platforms),
+    )
     shutil.rmtree(ctx.data_dir, ignore_errors=True)
 
 
