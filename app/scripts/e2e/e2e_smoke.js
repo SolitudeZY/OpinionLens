@@ -123,8 +123,8 @@ async function main() {
     };
   });
 
-  /* -------------------------------------------- 3 设置 → 关于（两张卡） */
-  await check('设置 → 关于：检查更新 / 数据目录 两张卡已渲染', async () => {
+  /* -------------------------------------------- 3 设置页：三个 tab 各就各位 */
+  await check('设置 → 关于/数据与启动/软件更新：卡片已按新结构分开', async () => {
     // full 模式走路由；no-sidecar 下 applyPage 固定渲染引导页，直接挂载设置视图（同一套 render 代码）
     const mount = await client.evaluate(`(function () {
       if (FS.mode === 'real' || FS.mode === 'preview') { FS.go('settings'); return 'route'; }
@@ -132,29 +132,44 @@ async function main() {
       return 'direct';
     })()`);
     await waitFor(`document.querySelector('[data-settings-tab="about"]')`, 10000, '设置页导航');
-    await client.evaluate(`(function () {
-      var tabBtn = document.querySelector('[data-settings-tab="about"]');
-      if (!tabBtn) throw new Error('未找到「关于」tab');
+
+    const clickTab = (tab) => `(function () {
+      var tabBtn = document.querySelector('[data-settings-tab="${tab}"]');
+      if (!tabBtn) throw new Error('未找到「${tab}」tab');
       tabBtn.click();
       return true;
-    })()`);
-    await waitFor(`document.querySelector('[data-settings-act="check-update"]')`, 10000, '关于面板');
-    const probe = await client.evaluate(`(function () {
+    })()`;
+
+    // 关于：只留说明性卡片（版本信息 / 开源协议 / 支持），不应再出现数据目录与更新按钮
+    await client.evaluate(clickTab('about'));
+    await waitFor(`document.querySelector('[data-settings-act="open-support"]')`, 10000, '关于面板');
+    const aboutProbe = await client.evaluate(`(function () {
       return {
-        check: !!document.querySelector('[data-settings-act="check-update"]'),
-        dataDir: !!document.querySelector('[data-settings-act="choose-data-dir"]'),
         support: !!document.querySelector('[data-settings-act="open-support"]'),
         repo: !!document.querySelector('[data-settings-act="open-repository"]'),
+        check: !!document.querySelector('[data-settings-act="check-update"]'),
+        dataDir: !!document.querySelector('[data-settings-act="choose-data-dir"]'),
         qrInApp: !!document.querySelector('img[src$="support-wechat.png"]'),
         tabs: document.querySelectorAll('[data-settings-tab]').length
       };
     })()`);
-    if (!probe.check) throw new Error('缺少「检查更新」卡片按钮');
-    if (!probe.dataDir) throw new Error('缺少「数据目录」卡片按钮');
-    if (!probe.support) throw new Error('缺少「支持这个项目」卡片入口');
-    if (!probe.repo) throw new Error('缺少「打开仓库」按钮');
-    if (probe.qrInApp) throw new Error('应用内不应内嵌收款码图片（商业观感 / 审核风险）');
-    return { detail: `mount=${mount} · tabs=${probe.tabs} · 三张卡 + 支持入口 · 应用内无收款码` };
+    if (!aboutProbe.support) throw new Error('缺少「支持这个项目」卡片入口');
+    if (!aboutProbe.repo) throw new Error('缺少「打开仓库」按钮');
+    if (aboutProbe.check) throw new Error('「关于」里不应再有检查更新（已拆到「软件更新」）');
+    if (aboutProbe.dataDir) throw new Error('「关于」里不应再有数据目录（已拆到「数据与启动」）');
+    if (aboutProbe.qrInApp) throw new Error('应用内不应内嵌收款码图片（商业观感 / 审核风险）');
+
+    // 软件更新：检查更新按钮在这
+    await client.evaluate(clickTab('update'));
+    await waitFor(`document.querySelector('[data-settings-act="check-update"]')`, 10000, '软件更新面板');
+
+    // 数据与启动：数据目录入口在这
+    await client.evaluate(clickTab('data'));
+    await waitFor(`document.querySelector('[data-settings-act="choose-data-dir"]')`, 10000, '数据与启动面板');
+
+    return {
+      detail: `mount=${mount} · tabs=${aboutProbe.tabs} · 关于/软件更新/数据与启动 三页各自就位 · 应用内无收款码`,
+    };
   });
 
   /* -------------------------------------------- 4 migrateDataDir 参数校验 */
