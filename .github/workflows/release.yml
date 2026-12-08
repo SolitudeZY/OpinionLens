@@ -188,7 +188,7 @@ jobs:
           }
           else {
             $repo = if ($env:MC_REPO_URL) { $env:MC_REPO_URL } else { 'git@github.com:SolitudeZY/MediaCrawler-source.git' }
-            $ref = if ($env:MC_REF) { $env:MC_REF } else { '4510b60ae2e50aecc68e44cb5227a429cfaf7f5c' }
+            $ref = if ($env:MC_REF) { $env:MC_REF } else { '29bf2b4c9ecbe02889935751b9e1a3b06408045b' }
             Write-Host "来源：$repo @ $ref"
             $scriptArgs = @('-RepoUrl', $repo, '-Ref', $ref)
             if ($env:MC_SSH_KEY_PATH) { $scriptArgs += @('-SshKeyPath', $env:MC_SSH_KEY_PATH) }

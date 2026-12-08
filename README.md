@@ -13,7 +13,7 @@
 [![Release pipeline](https://github.com/SolitudeZY/OpinionLens/actions/workflows/release.yml/badge.svg)](https://github.com/SolitudeZY/OpinionLens/actions/workflows/release.yml)
 [![Electron](https://img.shields.io/badge/Electron-45-47848F?logo=electron&logoColor=white)](app/desktop/package.json)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](app/sidecar/README.md)
-[![Release](https://img.shields.io/badge/release-0.8.2-blue)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/release-0.8.3-blue)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 </div>
@@ -359,13 +359,13 @@ A：MediaCrawler 为第三方开源项目（非商业学习许可），本仓库
 
 > **2026-12 更新：上游 `NanmiCoder/MediaCrawler` 已永久停止维护并删除全部历史代码**（仓库 archived，
 > 默认分支改为 `deprecated`），原来的固定 commit 在公网上已经不存在，默认的 `git clone` 必然失败。
-> 现在从**私有快照仓库**取源码：`SolitudeZY/MediaCrawler-source`（非 fork，pin `4510b60`，
-> 内含 `SOURCE_NOTE.md` 记录来源与 commit）。脚本支持四种来源：
+> 现在从**私有快照仓库**取源码：`SolitudeZY/MediaCrawler-source`（非 fork，pin `29bf2b4`，
+> 内含 `SOURCE_NOTE.md` 记录来源、commit 与相对上游的补丁）。脚本支持四种来源：
 >
 > ```powershell
 > # 1) 私有快照仓库（需要 SSH 部署密钥，CI 就是这么取的）
 > .\scripts\setup_mediacrawler.ps1 -RepoUrl git@github.com:SolitudeZY/MediaCrawler-source.git `
->     -Ref 4510b60ae2e50aecc68e44cb5227a429cfaf7f5c -SshKeyPath C:\path\to\deploy_key
+>     -Ref 29bf2b4c9ecbe02889935751b9e1a3b06408045b -SshKeyPath C:\path\to\deploy_key
 > # 2) 自己的镜像仓库
 > .\scripts\setup_mediacrawler.ps1 -RepoUrl https://github.com/<you>/MediaCrawler.git -Ref <commit>
 > # 3) 源码压缩包（压缩包内可带一层顶层目录）

@@ -65,6 +65,23 @@ QR_KEEPALIVE_PLACEHOLDER = (
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
 )
 QR_TIEBA_STRICT_DECODE = True  # 贴吧候选必须能被 cv2 解码（避免占位图/横幅）
+
+
+def _qr_decoder_available() -> bool:
+    """安装包是否带二维码解码器（cv2）。
+
+    0.8.3 起安装包不再带 cv2 + numpy（合计约 108 MB），只有抖音滑块自动破解和这里的
+    二维码解码会用到。解码缺席时，贴吧的「必须能解码」强校验会退化成几何+纹理校验——
+    否则每个候选都会被判无效，登录直接卡死。
+    """
+    try:
+        import cv2  # noqa: F401
+    except Exception:  # noqa: BLE001 - 缺包/缺 DLL 都算不可用
+        return False
+    return True
+
+
+QR_DECODER_AVAILABLE = _qr_decoder_available()
 DEFAULT_QR_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
@@ -294,7 +311,10 @@ class QrCapture:
             print("[engine] show_qrcode 收到空/无法解码的二维码数据，已忽略", flush=True)
             return
         valid = validate_qr_bytes(raw)
-        if valid.get("ok") and self.platform == "tieba" and QR_TIEBA_STRICT_DECODE and not valid.get("decoded"):
+        # 强校验只在「解码器在场」时生效：没有 cv2 就没有 decoded 字段，
+        # 继续强制只会让贴吧每个候选都被判无效（见 _qr_decoder_available 的说明）。
+        if (QR_DECODER_AVAILABLE and valid.get("ok") and self.platform == "tieba"
+                and QR_TIEBA_STRICT_DECODE and not valid.get("decoded")):
             valid = dict(valid)
             valid["ok"] = False
             valid["reason"] = f"tieba_not_decodable({valid.get('reason') or 'no_cv2_decode'})"

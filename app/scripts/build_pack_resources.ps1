@@ -247,6 +247,27 @@ if ($SkipPrune) {
     )
     foreach ($d in $unusedFeatures) { Invoke-PrunePath -Glob $d.G -Why $d.W }
 
+    # --- 4.7 大依赖：已通过代码改动摘掉（2026-12-08 / 0.8.3）-----------------
+    #   这些包不是「猜着没用」，而是先把上游的模块级 import 改成按需加载，再整包删：
+    #     * cv2 / numpy    → MediaCrawler/tools/slider_util.py 改成方法内 `_cv2_numpy()`；
+    #                        抖音登录 check_page_display_slider 捕获 SliderUnavailableError 后
+    #                        直接放开人工完成滑块（不再 sys.exit）。
+    #                        app/engine/adapters/qr.py 的贴吧强校验按「解码器在场」才生效。
+    #     * pandas         → media_platform/bilibili/core.py 的 pd.date_range 换成标准库 _date_range。
+    #     * matplotlib / jieba / wordcloud → tools/words.py 改成 _heavy_deps() 延迟导入。
+    #   合计省下约 160 MB staging（安装包约 −40 MB）。
+    #   代价：抖音滑块不再自动拖动（人工接管）；贴吧二维码少了「能解码」这层强校验。
+    $heavyDeps = @(
+        @{ G = 'runtime\python\Lib\site-packages\cv2*';        W = 'cv2：滑块匹配/二维码解码已改成可选（省 ~72 MB）' },
+        @{ G = 'runtime\python\Lib\site-packages\numpy*';      W = 'numpy：仅 cv2 数组用，随 cv2 一起摘掉（省 ~34 MB）' },
+        @{ G = 'runtime\python\Lib\site-packages\pandas*';     W = 'pandas：B 站日期区间改用标准库（省 ~24 MB）' },
+        @{ G = 'runtime\python\Lib\site-packages\matplotlib*'; W = 'matplotlib：词云延迟导入后不再需要（省 ~18 MB）' },
+        @{ G = 'runtime\python\Lib\site-packages\fontTools*';  W = 'fontTools：matplotlib 的字体子模块依赖' },
+        @{ G = 'runtime\python\Lib\site-packages\jieba*';      W = 'jieba：词云延迟导入后不再需要（省 ~7 MB）' },
+        @{ G = 'runtime\python\Lib\site-packages\wordcloud*';  W = 'wordcloud：engine 侧本来就是占位模块' }
+    )
+    foreach ($d in $heavyDeps) { Invoke-PrunePath -Glob $d.G -Why $d.W }
+
     # --- 5. 编译期产物 / tkinter 无关部分 ----------------------------------
     $buildArtifacts = @(
         @{ G = 'runtime\python\include';                    W = 'CPython C 头文件：运行期不需要' },
@@ -365,7 +386,7 @@ if (-not $SkipRuntime) {
     Step 'verifying pruned runtime（import 探针 + 关键功能）'
     $pyExe = Join-Path $OutDir 'runtime\python\python.exe'
     $env:PYTHONNOUSERSITE = '1'
-    $probeOut = & $pyExe -B -c 'import fastapi, uvicorn, httpx, pandas, openpyxl, sqlalchemy, playwright, cv2, jieba, PIL, matplotlib, wordcloud, numpy, lxml, parsel, typer, rich, aiosqlite, aiofiles, websockets, execjs; print("runtime imports ok")' 2>&1
+    $probeOut = & $pyExe -B -c 'import fastapi, uvicorn, httpx, openpyxl, sqlalchemy, playwright, PIL, lxml, parsel, typer, rich, aiosqlite, aiofiles, websockets, execjs; print("runtime imports ok")' 2>&1
     if ($LASTEXITCODE -ne 0) { Fail "portable Python import check failed: $probeOut" }
     Write-Host "    $probeOut"
 
@@ -376,61 +397,33 @@ import os
 import sys
 import tempfile
 
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
-import cv2
-import jieba
-import numpy as np
 import openpyxl
 import PIL.Image
-from wordcloud import WordCloud
+import tempfile  # noqa: F401  （探针里用得上，保留 import 以便后续扩展）
 
 tmp = sys.argv[1]
 os.makedirs(tmp, exist_ok=True)
 
-# pandas / numpy
-import pandas as pd
-df = pd.DataFrame({"a": [1, 2, 3], "b": ["x", "y", "z"]})
-assert df["a"].sum() == 6
+# cv2 / numpy / pandas / matplotlib / jieba / wordcloud 已通过「改代码 + 剪裁」彻底摘掉，
+# 这里反过来断言它们确实不在：哪天又被打回来，安装包体积会悄悄涨回去。
+for gone in ("cv2", "numpy", "pandas", "matplotlib", "jieba", "fontTools", "wordcloud"):
+    try:
+        __import__(gone)
+    except ImportError:
+        continue
+    raise AssertionError("%s 仍在打包运行时里：剪裁或延迟导入没生效" % gone)
 
-# openpyxl 往返
+# openpyxl 往返（Excel 导出）
 wb = openpyxl.Workbook()
 wb.active["A1"] = "报告"
 xlsx = os.path.join(tmp, "t.xlsx")
 wb.save(xlsx)
 assert openpyxl.load_workbook(xlsx).active["A1"].value == "报告"
 
-# jieba（分词；posseg/analyse 已按“本项目未使用”剪掉，这里只验 cut/lcut/add_word）
-words = jieba.lcut("今天天气不错，我们去公园散步")
-assert words, "jieba.lcut 返回空"
-jieba.add_word("舆情分析")
-assert "舆情分析" in jieba.lcut("舆情分析很重要")
-
-# Pillow 往返
+# Pillow 往返（二维码/图片校验走 PIL，不再依赖 cv2）
 png = os.path.join(tmp, "p.png")
 PIL.Image.new("RGB", (64, 32), (10, 120, 200)).save(png)
 assert PIL.Image.open(png).size == (64, 32)
-
-# OpenCV：模板匹配（滑动验证码路径）
-hay = np.zeros((48, 48), np.uint8)
-hay[12:36, 12:36] = 255
-needle = np.zeros((24, 24), np.uint8)
-needle[:] = 255
-cv2.matchTemplate(hay, needle, cv2.TM_CCOEFF_NORMED)
-cv2.imwrite(os.path.join(tmp, "cv.png"), cv2.imread(png))
-
-# matplotlib（报告图表）
-fig, ax = plt.subplots()
-ax.plot([1, 2, 3])
-ax.set_title("probe")
-fig.savefig(os.path.join(tmp, "m.png"))
-plt.close(fig)
-
-# wordcloud（媒体词云）
-wc = WordCloud(width=160, height=100, background_color="white")
-wc.generate_from_frequencies({"舆情": 10, "报告": 8})
-wc.to_file(os.path.join(tmp, "wc.png"))
 
 # playwright：驱动 node 必须解析到真实存在的可执行文件
 from playwright._impl._driver import compute_driver_executable
@@ -506,6 +499,7 @@ $info = [ordered]@{
     pruned = $manifest.prune_enabled
     pruned_mb = $prunedTotalMB
 }
+
 $info | ConvertTo-Json -Depth 4 | Set-Content -Encoding UTF8 (Join-Path $OutDir 'build-info.json')
 
 Step 'staging ready'
