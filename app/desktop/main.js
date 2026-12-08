@@ -1781,15 +1781,31 @@ function registerIpc() {
     }
     let spawnError = null;
     try {
+      /* 看护进程必须「二次拉起」，不能直接 spawn(detached:true)。
+       * 实测（Windows 11 + Electron 45）：
+       *   - detached:true → 等价于 DETACHED_PROCESS，powershell.exe 拿不到控制台，
+       *     进程立刻以 0 退出、脚本一行都不执行（连 install.log 都不会建）——
+       *     这就是「点了更新、关了程序、版本没变」的根因；
+       *   - 不加 detached → 父进程退出时它被一起带走，等不到安装那一步；
+       *   - 由一个前导 PowerShell 用 Start-Process 再拉起看护脚本 → 既真的执行、又能活过本进程。
+       * 前导进程只负责 launch，用 -Command 一步完成，退出很快。
+       */
+      const psArg = (value) => "'" + String(value).replace(/'/g, "''") + "'";
+      const innerArgs = [
+        '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+        '-WindowStyle', 'Hidden', '-File', watcherPath,
+      ];
+      const launcher =
+        `Start-Process -FilePath 'powershell.exe' -ArgumentList @(${innerArgs.map(psArg).join(',')}) -WindowStyle Hidden`;
       const child = spawn('powershell.exe', [
-        '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', watcherPath,
-      ], { detached: true, stdio: 'ignore', windowsHide: true });
+        '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-Command', launcher,
+      ], { stdio: 'ignore', windowsHide: true });
       child.on('error', (error) => {
         spawnError = error;
         appendMainLog(`静默安装看护进程 spawn 出错：${error.message}`);
       });
       child.unref();
-      await new Promise((resolve) => setTimeout(resolve, 250));
+      await new Promise((resolve) => setTimeout(resolve, 400));
       if (spawnError) return { ok: false, error: `启动静默安装失败：${spawnError.message}` };
       appendMainLog(
         `静默安装已排队：${path.basename(abs)} /S /D=${installDir}（应用退出后由看护进程执行；日志 ${installLog}）`

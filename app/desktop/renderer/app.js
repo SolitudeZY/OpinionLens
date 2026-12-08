@@ -418,6 +418,85 @@
     if (ver) ver.textContent = 'v' + FS.versionLabel();
   };
 
+  /* 顶栏版本号：hover 时静默探测一次是否最新（5 分钟内复用结果），点击跳到「设置 → 软件更新」 */
+  var versionProbe = { at: 0, busy: false, latest: '', hasUpdate: false, error: '' };
+
+  function versionChipHtml() {
+    var label = 'v' + FS.escape(FS.versionLabel());
+    var chipClass = 'status-chip is-muted is-optional version-chip';
+    var titleText = '点击查看软件更新';
+    var tail = '<b>' + label + '</b>';
+    if (versionProbe.busy) {
+      tail += '<span class="spinner version-spinner"></span>';
+      titleText = '正在检查是否有新版本…';
+    } else if (versionProbe.hasUpdate && versionProbe.latest) {
+      chipClass = 'status-chip is-warn version-chip has-update';
+      tail = '<b>' + label + '</b><span class="version-tip">新版本 v' + FS.escape(versionProbe.latest) + '</span>';
+      titleText = '有新版本 v' + versionProbe.latest + '，点击查看更新';
+    } else if (versionProbe.latest) {
+      tail = '<b>' + label + '</b><span class="version-tip">已是最新</span>';
+      titleText = '已是最新版本（' + versionProbe.latest + '），点击查看更新设置';
+    } else if (versionProbe.error) {
+      titleText = versionProbe.error + '（点击查看更新设置）';
+    }
+    return '<button type="button" class="' + chipClass + '" id="topbar-version" title="' + FS.escape(titleText) + '">' +
+      FS.icon('info') + '<span>版本</span>' + tail + '</button>';
+  }
+
+  function probeVersion() {
+    if (versionProbe.busy) return;
+    if (versionProbe.latest && Date.now() - versionProbe.at < 5 * 60 * 1000) return; // 5 分钟内不重复探测
+    /* 更新检查走主进程（renderer 不直连 GitHub），和「设置 → 软件更新」用的是同一个入口 */
+    var fsapi = window.fsapi;
+    if (!fsapi || typeof fsapi.checkUpdate !== 'function') return;
+    versionProbe.busy = true;
+    versionProbe.error = '';
+    refreshVersionChip();
+    fsapi.checkUpdate().then(function (res) {
+      var data = res || {};
+      versionProbe.at = Date.now();
+      if (data.ok === false) {
+        versionProbe.error = data.error || '检查更新失败';
+        versionProbe.latest = '';
+        versionProbe.hasUpdate = false;
+      } else {
+        versionProbe.latest = String(data.latest || data.current || '');
+        versionProbe.hasUpdate = !!data.hasUpdate;
+      }
+    }).catch(function () {
+      versionProbe.error = '检查更新失败';
+      versionProbe.latest = '';
+      versionProbe.hasUpdate = false;
+    }).finally(function () {
+      versionProbe.busy = false;
+      refreshVersionChip();
+    });
+  }
+
+  function refreshVersionChip() {
+    var current = document.getElementById('topbar-version');
+    if (!current) return;
+    var wrap = document.createElement('div');
+    wrap.innerHTML = versionChipHtml();
+    var next = wrap.firstElementChild;
+    if (next) current.replaceWith(next);
+    bindVersionChip();
+  }
+
+  function bindVersionChip() {
+    var chip = document.getElementById('topbar-version');
+    if (!chip) return;
+    chip.addEventListener('mouseenter', probeVersion);
+    chip.addEventListener('focus', probeVersion);
+    chip.addEventListener('click', function () {
+      if (typeof FS.openSettingsPanel === 'function') {
+        FS.openSettingsPanel('update');
+        return;
+      }
+      FS.toast({ tone: 'info', title: '请前往「设置 → 软件更新」', duration: 3000 });
+    });
+  }
+
   FS.renderTopbar = function () {
     var box = $('#topbar-status');
     if (!box) return;
@@ -437,9 +516,10 @@
     var dirChip = dataDir
       ? '<span class="status-chip is-muted is-optional" title="数据目录：' + FS.escape(dataDir) + '">' + FS.icon('folder') + '<span class="path">' + FS.escape(FS.shortPath(dataDir, 40)) + '</span></span>'
       : '';
-    var versionChip = '<span class="status-chip is-muted is-optional" title="应用版本 / 本地服务版本">' + FS.icon('info') + '<span>版本</span><b>v' + FS.escape(FS.versionLabel()) + '</b></span>';
+    var versionChip = versionChipHtml();
     var refreshBtn = '<button class="icon-btn" id="topbar-refresh" title="刷新当前页面数据">' + FS.icon('refresh') + '</button>';
     box.innerHTML = serverChip + dirChip + versionChip + refreshBtn;
+    bindVersionChip();
     var btn = $('#topbar-refresh');
     if (btn) {
       btn.addEventListener('click', function () {

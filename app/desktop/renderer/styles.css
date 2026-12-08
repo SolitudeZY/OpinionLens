@@ -247,6 +247,19 @@ svg { display: block; }
 }
 .status-chip .icon { width: 13px; height: 13px; color: var(--ink-3); }
 .status-chip b { font-weight: 600; color: var(--ink-1); font-family: var(--font-num); }
+/* 中文标签 + 数字混排时，等宽数字字体基线会跟正文错开（「本地服务」和「在线」不在一条线上）：
+   把加粗段的字体重置成继承，再用 align-items 统一对齐。 */
+.status-chip b { font-family: inherit; line-height: 1; letter-spacing: 0; }
+.status-chip { line-height: 1; }
+.status-chip .icon { flex: none; }
+/* 顶栏版本号做成按钮：可点、可 hover 探测 */
+button.status-chip { font: inherit; color: inherit; cursor: pointer; appearance: none; }
+button.status-chip:hover { border-color: var(--ink-4); background: var(--surface); }
+button.status-chip:focus-visible { outline: none; box-shadow: var(--ring); }
+.version-chip .version-tip { color: var(--ink-3); font-size: 11px; margin-left: 2px; }
+.version-chip.has-update { border-color: var(--warn-line); background: var(--warn-soft); color: var(--warn); }
+.version-chip.has-update .version-tip { color: var(--warn); font-weight: 600; }
+.version-spinner { width: 11px; height: 11px; margin-left: 2px; }
 .status-chip .path { font-family: var(--font-mono); font-size: 11px; color: var(--ink-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: ltr; max-width: 220px; }
 .status-chip.is-ok { border-color: var(--pos-line); background: var(--pos-soft); color: var(--pos); }
 .status-chip.is-ok b { color: var(--pos); }
@@ -1678,6 +1691,17 @@ svg { display: block; }
 .settings-actions.actions-left { justify-content: flex-start; }
 .settings-hint-card .card-body,
 .settings-hint-body { display: flex; flex-direction: column; gap: 8px; font-size: var(--text-xs); color: var(--ink-2); line-height: 1.7; }
+/* 设置页信息层级：标题深、正文灰、说明更淡。之前整块都是近黑色，长段落扫不动。 */
+.settings-stack .card-title { color: var(--ink-1); }
+.settings-stack .card-title .sub { color: var(--ink-3); }
+.settings-stack .card-body { color: var(--ink-2); }
+.settings-stack .settings-hint-body p { color: var(--ink-3); }
+.settings-stack .settings-hint-body p b { color: var(--ink-1); font-weight: 600; }
+.rule-item .rule-main b { color: var(--ink-1); font-weight: 600; }
+.rule-item + .rule-item { border-left-color: var(--line-soft); }
+/* 设置页里的勾选项要左对齐：docx 弹窗里 align-self:end 是给两列网格用的，搬到纵向列表里会把开关甩到最右 */
+.settings-hint-body .docx-field.docx-check { align-self: flex-start; gap: 8px; }
+.settings-hint-body .docx-field.docx-check span b { font-weight: 600; }
 .settings-hint-body b { color: var(--ink-1); }
 .settings-hint-body code, .settings-hint-body .mono { font-family: var(--font-mono); font-size: var(--text-2xs); background: var(--surface-2); border: 1px solid var(--line-soft); border-radius: 3px; padding: 1px 4px; }
 .settings-note-card .card-body { font-size: var(--text-xs); color: var(--ink-2); line-height: 1.7; }

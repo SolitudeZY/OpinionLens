@@ -15,8 +15,10 @@
     { id: 'model', label: '模型 API', icon: 'server', sub: '报告叙述直连模型' },
     { id: 'notify', label: '通知推送', icon: 'bell', sub: 'SMTP / 微信 / Server酱 / Bark' },
     { id: 'schedule', label: '定时采集', icon: 'clock', sub: '到点自动跑并出报告' },
-    { id: 'pool', label: '账号池', icon: 'users', sub: '选号策略 / 限额 / 旧目录迁移' },
-    { id: 'about', label: '关于', icon: 'info', sub: '版本 / 数据目录 / 常驻启动' }
+    { id: 'pool', label: '账号池', icon: 'users', sub: '选号策略 / 限额' },
+    { id: 'data', label: '数据与启动', icon: 'folder', sub: '数据目录 / 开机常驻' },
+    { id: 'update', label: '软件更新', icon: 'download', sub: '检查更新 / 安装新版本' },
+    { id: 'about', label: '关于', icon: 'info', sub: '版本信息与开源说明' }
   ];
 
   /** 契约 §2.1：9 类可订阅事件 */
@@ -179,6 +181,8 @@
     if (tab === 'notify') return notifyPanelHtml();
     if (tab === 'schedule') return schedulePanelHtml();
     if (tab === 'pool') return poolPanelHtml();
+    if (tab === 'data') return dataPanelHtml();
+    if (tab === 'update') return updatePanelHtml();
     return aboutPanelHtml();
   }
   function render() {
@@ -247,7 +251,9 @@
     else if (tab === 'notify') loadNotify(force);
     else if (tab === 'schedule') loadSchedules(force);
     else if (tab === 'pool') loadPool(force);
-    else if (tab === 'about') { loadUpdateState(force); loadAutoLaunch(false); }
+    else if (tab === 'update') loadUpdateState(force);
+    else if (tab === 'data') loadAutoLaunch(force);
+    else if (tab === 'about') loadAutoLaunch(false);
   }
 
   /* ---------- 模型 API ---------- */
@@ -685,7 +691,7 @@
       '<div class="card-body"><div class="rule-grid">' +
         EVENT_TYPES.map(function (ev) {
           var rule = ruleOf(ev.type);
-          return '<div class="rule-item"><span class="rule-main"><b>' + esc(rule.event_label || ev.label) + '</b><small>' + esc(ev.type) + '</small></span>' +
+          return '<div class="rule-item"><span class="rule-main" title="' + esc(ev.type) + '"><b>' + esc(rule.event_label || ev.label) + '</b></span>' +
             '<label class="switch" title="订阅 / 退订"><input type="checkbox" data-rule-toggle="' + esc(ev.type) + '"' + (rule.enabled !== false ? ' checked' : '') + '>' +
               '<span class="switch-track"></span></label></div>';
         }).join('') +
@@ -1198,7 +1204,7 @@
       st.openAtLogin = !!data.openAtLogin;
       st.packaged = !!data.packaged;
       st.loaded = true;
-      renderPanelIfActive('about');
+      renderPanelIfActive('data');
     }).catch(function () { st.loaded = true; });
   }
 
@@ -1223,7 +1229,7 @@
       FS.toast({ tone: 'error', title: '设置开机自启失败', text: FS.errText(err, '') });
     }).finally(function () {
       st.saving = false;
-      renderPanelIfActive('about');
+      renderPanelIfActive('data');
     });
   }
 
@@ -1246,8 +1252,6 @@
   function aboutPanelHtml() {
     var info = FS.info || {};
     var sys = FS.system || {};
-    var dataDir = FS.dataDir() || '';
-    var logsDir = sys.logs_dir || (dataDir ? dataDir + '\\logs' : '');
     var modeText = FS.mode === 'real' ? (FS.connectionLost ? '本地服务：重连中' : '本地服务：在线')
       : FS.mode === 'preview' ? '静态预览（Mock 数据）'
         : FS.mode === 'offline' ? '本地服务：未就绪' : '本地服务：连接中';
@@ -1261,23 +1265,12 @@
         aboutRowHtml('产品名称', '舆见 OpinionLens') +
         aboutRowHtml('本地服务版本', sys.version || '—', true) +
         aboutRowHtml('服务地址', info.baseUrl || '—', true) +
-        aboutRowHtml('数据目录', dataDir || '—', true) +
         (info.installDir ? aboutRowHtml('安装位置', info.installDir, true) : '') +
-        aboutRowHtml('日志目录', logsDir || '—', true) +
         aboutRowHtml('Electron', info.electronVersion || '—', true) +
         aboutRowHtml('Python', info.python || sys.python || '—', true) +
         (sidecar.error ? aboutRowHtml('服务启动错误', sidecar.error) : '') +
-      '</div>' +
-      '<div class="settings-actions actions-left">' +
-        '<button class="btn btn-ghost" data-settings-act="open-data-dir">' + FS.icon('folder') + '打开数据目录</button>' +
-        (info.installDir ? '<button class="btn btn-ghost" data-settings-act="open-install-dir">' + FS.icon('folder') + '打开安装目录</button>' : '') +
-        '<button class="btn btn-ghost" data-settings-act="open-logs-dir">' + FS.icon('terminal') + '打开日志目录</button>' +
-        '<button class="btn btn-quiet" data-settings-act="copy-diag">' + FS.icon('info') + '复制诊断信息</button>' +
       '</div></div>' +
     '</section>';
-    body += dataStoreCardHtml();
-    body += autoLaunchCardHtml();
-    body += updateCardHtml();
     body += '<section class="card">' +
       '<div class="card-head"><div class="card-title">' + FS.icon('shield') + '开源协议与免责声明</div>' +
         '<span class="chip chip-muted">MIT</span></div>' +
@@ -1297,6 +1290,33 @@
     '</section>';
     body += supportCardHtml();
     return '<div class="settings-stack">' + body + '</div>';
+  }
+
+  /* ---------- 数据与启动：数据目录 / 迁移 / 开机常驻 / 诊断 ---------- */
+  function dataPanelHtml() {
+    var info = FS.info || {};
+    var body = '';
+    body += dataStoreCardHtml();
+    body += autoLaunchCardHtml();
+    body += '<section class="card">' +
+      '<div class="card-head"><div class="card-title">' + FS.icon('terminal') + '目录与诊断</div></div>' +
+      '<div class="card-body">' +
+        '<div class="settings-actions actions-left">' +
+          '<button class="btn btn-ghost" data-settings-act="open-data-dir">' + FS.icon('folder') + '打开数据目录</button>' +
+          (info.installDir ? '<button class="btn btn-ghost" data-settings-act="open-install-dir">' + FS.icon('folder') + '打开安装目录</button>' : '') +
+          '<button class="btn btn-ghost" data-settings-act="open-logs-dir">' + FS.icon('terminal') + '打开日志目录</button>' +
+          '<button class="btn btn-quiet" data-settings-act="copy-diag">' + FS.icon('info') + '复制诊断信息</button>' +
+        '</div>' +
+        '<div class="settings-hint-body" style="margin-top:12px">' +
+          '<p>采集数据、登录态、导出文件、报告与日志都在数据目录下；迁移后旧目录会保留，可手动删除。</p>' +
+        '</div>' +
+      '</div></section>';
+    return '<div class="settings-stack">' + body + '</div>';
+  }
+
+  /* ---------- 软件更新：只放与更新有关的卡片 ---------- */
+  function updatePanelHtml() {
+    return '<div class="settings-stack">' + updateCardHtml() + '</div>';
   }
 
   /* ---------- 关于：支持这个项目（只放文案与链接，不内嵌收款码） ---------- */
@@ -2557,7 +2577,7 @@
         if (now - (st.progressRenderedAt || 0) < 500 && Math.abs(pct - lastPct) < 1 && pct !== 100) return;
         st.progressRenderedAt = now;
         st.progressRenderedPct = pct;
-        renderPanelIfActive('about');
+        renderPanelIfActive('update');
       });
       unsubUpdateProgress = typeof off === 'function' ? off : null;
     } catch (e) {
@@ -2576,7 +2596,7 @@
     st.checking = true;
     st.error = '';
     st.dismissed = false;
-    renderPanelIfActive('about');
+    renderPanelIfActive('update');
     window.fsapi.checkUpdate().then(function (res) {
       var out = res || {};
       if (out.ok === false) {
@@ -2599,7 +2619,7 @@
       st.error = FS.errText(err, '检查更新失败');
     }).finally(function () {
       st.checking = false;
-      renderPanelIfActive('about');
+      renderPanelIfActive('update');
     });
   }
   function downloadUpdatePackage(onDone) {
@@ -2618,7 +2638,7 @@
     st.downloadedSize = 0;
     st.progress = { received: 0, total: FS.ui.numOr(dl.size, 0), percent: 0 };
     startUpdateProgress();
-    renderPanelIfActive('about');
+    renderPanelIfActive('update');
     window.fsapi.downloadUpdate({ url: dl.url, name: FS.ui.strOr(dl.name, '') }).then(function (res) {
       var out = res || {};
       if (out.ok === false) {
@@ -2641,7 +2661,7 @@
       st.downloading = false;
       st.progress = null;
       stopUpdateProgress();
-      renderPanelIfActive('about');
+      renderPanelIfActive('update');
     });
   }
   /** 一键更新：未下载先下载 → app:runUpdateInstaller {silent:true} → 应用自动退出并重启 */
@@ -2654,7 +2674,7 @@
     var runSilent = function (filePath) {
       st.installing = true;
       st.error = '';
-      renderPanelIfActive('about');
+      renderPanelIfActive('update');
       window.fsapi.runUpdateInstaller(filePath, { silent: true }).then(function (res) {
         var out = res || {};
         if (out.ok === false) {
@@ -2666,7 +2686,7 @@
             text: st.error + '。可点「打开发布页」手动下载安装。',
             duration: 8000
           });
-          renderPanelIfActive('about');
+          renderPanelIfActive('update');
           return;
         }
         FS.toast({
@@ -2676,12 +2696,12 @@
           duration: 8000
         });
         if (out.dryRun) st.installing = false;
-        renderPanelIfActive('about');
+        renderPanelIfActive('update');
       }).catch(function (err) {
         st.installing = false;
         st.error = FS.errText(err, '启动静默安装失败');
         FS.toast({ tone: 'error', title: '一键更新失败', text: st.error });
-        renderPanelIfActive('about');
+        renderPanelIfActive('update');
       });
     };
     if (st.downloadedPath) { runSilent(st.downloadedPath); return; }
@@ -2709,7 +2729,7 @@
       st.result = null;
       st.error = '';
       FS.toast({ tone: 'info', title: '已跳过 v' + st.skipped, text: '之后的自动检查不再提示该版本；想更新时点「检查更新」即可。' });
-      renderPanelIfActive('about');
+      renderPanelIfActive('update');
     }).catch(function (err) {
       FS.toast({ tone: 'error', title: '跳过版本失败', text: FS.errText(err, '请稍后重试') });
     });
@@ -2720,18 +2740,18 @@
     var next = !!enabled;
     var prev = st.auto;
     st.auto = next;
-    renderPanelIfActive('about');
+    renderPanelIfActive('update');
     if (!hasApi('setAutoUpdate')) return;
     window.fsapi.setAutoUpdate({ enabled: next }).then(function (res) {
       var out = res || {};
       if (out.ok === false) throw new Error(FS.ui.strOr(out.error, '保存失败'));
       st.auto = out.autoCheckEnabled !== false;
       FS.toast({ tone: 'info', title: st.auto ? '已开启自动检查更新' : '已关闭自动检查更新', duration: 2400 });
-      renderPanelIfActive('about');
+      renderPanelIfActive('update');
     }).catch(function (err) {
       st.auto = prev;
       FS.toast({ tone: 'error', title: '保存自动检查设置失败', text: FS.errText(err, '请稍后重试') });
-      renderPanelIfActive('about');
+      renderPanelIfActive('update');
     });
   }
   function runInstaller() {
@@ -2788,7 +2808,7 @@
         if (!p) return;
         var percent = (p.percent === null || p.percent === undefined) ? null : FS.ui.numOr(p.percent, 0);
         state.datadir.progress = { step: FS.ui.strOr(p.step, ''), label: FS.ui.strOr(p.label, ''), percent: percent };
-        renderPanelIfActive('about');
+        renderPanelIfActive('update');
       });
       unsubDataDirProgress = typeof off === 'function' ? off : null;
     } catch (e) {
@@ -2813,7 +2833,7 @@
     if (!hasApi('chooseDataDir') || !hasApi('migrateDataDir')) { previewApiToast('当前环境不支持更改数据目录'); return; }
     st.picking = true;
     st.error = '';
-    renderPanelIfActive('about');
+    renderPanelIfActive('update');
     window.fsapi.chooseDataDir().then(function (res) {
       var out = res || {};
       if (!out.ok) {
@@ -2823,7 +2843,7 @@
       var target = String(out.path || '').trim();
       if (!target) return;
       st.picking = false;
-      renderPanelIfActive('about');
+      renderPanelIfActive('update');
       FS.confirm({
         title: '更改数据目录',
         text: '将停止本地服务，把现有数据复制到 ' + target + '；旧目录保留不删除，迁移完成后应用会自动重启。是否继续？',
@@ -2835,7 +2855,7 @@
       FS.toast({ tone: 'error', title: '选择目录失败', text: st.error });
     }).finally(function () {
       st.picking = false;
-      renderPanelIfActive('about');
+      renderPanelIfActive('update');
     });
   }
   function migrateDataDir(target) {
@@ -2846,7 +2866,7 @@
     st.error = '';
     st.progress = { step: 'starting', label: '准备迁移…', percent: null };
     startDataDirProgress();
-    renderPanelIfActive('about');
+    renderPanelIfActive('update');
     window.fsapi.migrateDataDir(target).then(function (res) {
       var out = res || {};
       if (out.ok === false) {
@@ -2863,7 +2883,7 @@
       st.migrating = false;
       stopDataDirProgress();
       if (st.error) st.progress = null;
-      renderPanelIfActive('about');
+      renderPanelIfActive('update');
     });
   }
   function resetDataDir() {
@@ -2881,7 +2901,7 @@
         st.migrating = true;
         st.error = '';
         st.progress = { step: 'restarting', label: '写入配置并重启…', percent: null };
-        renderPanelIfActive('about');
+        renderPanelIfActive('update');
         window.fsapi.resetDataDir().then(function (res) {
           var out = res || {};
           if (out.ok === false) {
@@ -2896,7 +2916,7 @@
         }).finally(function () {
           st.migrating = false;
           st.progress = null;
-          renderPanelIfActive('about');
+          renderPanelIfActive('update');
         });
       }
     });
@@ -3060,6 +3080,31 @@
     openModals = [];
   }
 
+  /* ------------------------------------------------------------ 跨页入口：顶栏版本号 → 软件更新 */
+  var pendingPanelTab = '';
+
+  /** 顶栏「版本」点击：切到设置页并打开指定小节（data / update / model …） */
+  FS.openSettingsPanel = function (tab) {
+    var target = String(tab || '').trim() || 'model';
+    if (FS.currentView === FS.views.settings) {
+      switchTab(target);
+      return true;
+    }
+    pendingPanelTab = target;
+    if (typeof FS.go === 'function') {
+      FS.go('settings');
+      return true;
+    }
+    pendingPanelTab = '';
+    return false;
+  };
+  function takePendingPanelTab() {
+    if (!pendingPanelTab) return '';
+    var tab = pendingPanelTab;
+    pendingPanelTab = '';
+    return tab;
+  }
+
   /* ------------------------------------------------------------ 跨页入口：报告中心 → 模型 API 配置 */
   var providerSetupAt = 0;   // >0 = 已请求：设置页下次渲染后自动打开「新增 provider」弹窗
 
@@ -3101,6 +3146,11 @@
     render: function (el) {
       viewEl = el;
       bindPageEvents(el);
+      var pendingTab = takePendingPanelTab();
+      if (pendingTab && pendingTab !== state.tab) {
+        state.tab = pendingTab;
+        panelEnterPending = true;
+      }
       var setup = takeProviderSetupRequest();
       if (setup && state.tab !== 'model') {
         state.tab = 'model';
