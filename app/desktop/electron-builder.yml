@@ -37,6 +37,10 @@ asar: true
 # Node 侧无原生模块，跳过 rebuild 可显著加快构建。
 npmRebuild: false
 
+# 打包后钩子：删掉 Electron 里只服务 WebGL/WebGPU 的可选二进制（dxcompiler / swiftshader /
+# vulkan-1 / d3dcompiler_47，合计约 35 MB）。界面是纯 2D DOM，用不上这些；详见脚本注释。
+afterPack: scripts/afterPack.js
+
 # 当前版本采用 normal 压缩以缩短构建时间；如需更小安装包可改 maximum（构建更慢）。
 compression: normal
 # 只保留实际用到的 3 种 Electron 语言包。
