@@ -946,9 +946,20 @@ async function openReportsDir() {
   }
 }
 
+/* 开机自启的命令行参数：打包版是 `OpinionLens.exe --tray`；
+ * 未打包时 process.execPath 是 electron.exe，它不含应用入口，必须把 app 目录带上，
+ * 否则注册表里会留下 `electron.exe --tray` —— 开机时 Electron 拿不到 app，
+ * 直接弹它自带的欢迎页（2026-12-09 用户实际踩到）。 */
+function autoLaunchArgs() {
+  return IS_PACKAGED ? ['--tray'] : [app.getAppPath(), '--tray'];
+}
+
 function readAutoLaunch() {
   try {
-    return Boolean(app.getLoginItemSettings().openAtLogin);
+    /* Windows 上 getLoginItemSettings 是拿「path + args」去比对注册表里那条命令行：
+     * 读的时候不带 args，就永远匹配不上 set 时写入的 --tray，状态恒定读成 false。
+     * 表现就是「点开启 → 勾选框弹回未选 → 每次都提示已关闭」。所以读写必须用同一套 args。 */
+    return Boolean(app.getLoginItemSettings({ args: autoLaunchArgs() }).openAtLogin);
   } catch (_) {
     return false;
   }
@@ -957,11 +968,10 @@ function readAutoLaunch() {
 function setAutoLaunch(enabled) {
   try {
     // args 里带上 --tray：开机拉起的是「后台常驻」形态，不会在用户登录时弹窗口
-    app.setLoginItemSettings({ openAtLogin: enabled, args: ['--tray'] });
-    appendMainLog(`开机自启已${enabled ? '开启' : '关闭'}（args=--tray）`);
+    app.setLoginItemSettings({ openAtLogin: enabled, args: autoLaunchArgs() });
+    appendMainLog(`开机自启已${enabled ? '开启' : '关闭'}（args=${autoLaunchArgs().join(' ')}）`);
     if (!IS_PACKAGED) {
-      // 开发态自启项指向 electron.exe 本体（没有应用目录参数），只有打包后才能真用
-      appendMainLog('[WARN] 未打包运行：开机自启项指向 electron.exe，请在安装版里验证');
+      appendMainLog('[WARN] 未打包运行：自启项指向 electron.exe + 应用目录，仅本机开发可用');
     }
   } catch (error) {
     appendMainLog(`设置开机自启失败：${error.message}`);
@@ -1478,9 +1488,9 @@ function registerIpc() {
   ipcMain.handle('app:setAutoLaunch', (_event, payload) => {
     const enabled = Boolean(payload && payload.enabled);
     try {
-      app.setLoginItemSettings({ openAtLogin: enabled, args: ['--tray'] });
+      app.setLoginItemSettings({ openAtLogin: enabled, args: autoLaunchArgs() });
       if (!IS_PACKAGED) {
-        appendMainLog('[WARN] 未打包运行：自启项指向 electron.exe，仅在安装版可用');
+        appendMainLog(`[WARN] 未打包运行：自启项指向 electron.exe ${app.getAppPath()} --tray（仅本机开发可用）`);
       }
       refreshTrayMenu(); // 托盘菜单的勾选状态要跟着变
       return { ok: true, openAtLogin: readAutoLaunch(), packaged: IS_PACKAGED };
@@ -1743,75 +1753,54 @@ function registerIpc() {
     const installDir = path.dirname(app.getPath('exe'));
     const updateTmpDir = path.dirname(abs);
     const installLog = path.join(updateTmpDir, 'install.log');
-    const watcherPath = path.join(updateTmpDir, 'install-watcher.ps1');
-    const psQuote = (value) => "'" + String(value).replace(/'/g, "''") + "'";
-    /* 看护脚本写成独立 .ps1 再 -File 执行：
-     *   - 不用 -Command 传一长串，省掉引号/转义地狱；
-     *   - **必须以 UTF-8 BOM 写入**：Windows PowerShell 5.1 无 BOM 时按 ANSI 读脚本，中文路径会乱码导致解析失败；
-     *   - 脚本正文只用 ASCII，中文只出现在传入的路径变量里（路径本身是参数，不受编码影响）。
+
+    /* 直接起安装器，不再套 PowerShell 看护进程。
+     *
+     * 历史（2026-12-08）：以为「静默模式下应用仍在运行 → NSIS 会中止」，于是加了一个看护
+     * PowerShell：等本进程退出 → 再启动安装器。2026-12-09 真机验证推翻了这个假设：
+     *   1) 安装器的 customCheckAppRunning（app/desktop/nsis-custom.nsh）本来就会执行
+     *      `taskkill /F /T /IM "OpinionLens.exe"` ——「应用在跑」根本不是问题；
+     *   2) 那句 taskkill 带 /T，会连 App 的整棵子进程树一起杀，而看护进程正是它的孙子进程，
+     *      所以安装器一起手就把看护杀了，日志永远停在 "starting silent install"。
+     * 结论：看护进程既多余、又必然被自己触发的安装器干掉。
+     *
+     * 另一个真机结论：`/S` 静默安装**不会**自动拉起应用——electron-builder 的模板里
+     * 是 `${ifNot} ${Silent} ${orIf} ${isForceRun}`，只有带 `--force-run` 才会 doStartApp。
+     * 不带这个参数的表现就是「装完了、什么都没有」，也就是用户说的「没反应」。
+     *
+     * 现在的流程：spawn 安装器（/S --force-run /D=<dir>）→ 立即退出 → 安装器杀残留 →
+     * 静默装 → 自己把新版本拉起来。全程约 50-60 秒，期间没有窗口，属正常。
      */
-    const watcherScript = [
-      "$ErrorActionPreference = 'Continue'",
-      `$log = ${psQuote(installLog)}`,
-      'function Log([string]$m) { try { Add-Content -LiteralPath $log -Value ("[{0}] {1}" -f (Get-Date -Format "HH:mm:ss"), $m) -Encoding UTF8 } catch {} }',
-      `Log ("watcher start, waiting for pid=${process.pid}")`,
-      `Wait-Process -Id ${process.pid} -ErrorAction SilentlyContinue`,
-      'Start-Sleep -Milliseconds 900',
-      'Log "app exited, starting silent install"',
-      `$exe = ${psQuote(abs)}`,
-      `$dir = ${psQuote(installDir)}`,
-      'try {',
-      '  $p = Start-Process -FilePath $exe -ArgumentList @("/S", "/D=$dir") -WindowStyle Hidden -PassThru -Wait',
-      '  Log ("installer exit code: " + $p.ExitCode)',
-      '} catch { Log ("install failed: " + $_.Exception.Message) }',
-      'Start-Sleep -Seconds 3',
-      'if (-not (Get-Process -Name OpinionLens -ErrorAction SilentlyContinue)) {',
-      '  try { Start-Process -FilePath (Join-Path $dir "OpinionLens.exe") -WindowStyle Normal; Log "relaunched app" } catch { Log ("relaunch failed: " + $_.Exception.Message) }',
-      '} else { Log "app already running (started by installer)" }',
-      'Log "watcher done"',
-      '',
-    ].join("\r\n");
-    try {
-      fs.mkdirSync(updateTmpDir, { recursive: true });
-      fs.writeFileSync(watcherPath, '\ufeff' + watcherScript, 'utf8');   // BOM：让 PowerShell 5.1 按 UTF-8 解析
-      appendMainLog(`静默安装看护脚本已写入：${watcherPath}`);
-    } catch (error) {
-      appendMainLog(`写入看护脚本失败：${error.message}`);
-      return { ok: false, error: `写入看护脚本失败：${error.message}` };
-    }
     let spawnError = null;
     try {
-      /* 看护进程必须「二次拉起」，不能直接 spawn(detached:true)。
-       * 实测（Windows 11 + Electron 45）：
-       *   - detached:true → 等价于 DETACHED_PROCESS，powershell.exe 拿不到控制台，
-       *     进程立刻以 0 退出、脚本一行都不执行（连 install.log 都不会建）——
-       *     这就是「点了更新、关了程序、版本没变」的根因；
-       *   - 不加 detached → 父进程退出时它被一起带走，等不到安装那一步；
-       *   - 由一个前导 PowerShell 用 Start-Process 再拉起看护脚本 → 既真的执行、又能活过本进程。
-       * 前导进程只负责 launch，用 -Command 一步完成，退出很快。
-       */
-      const psArg = (value) => "'" + String(value).replace(/'/g, "''") + "'";
-      const innerArgs = [
-        '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
-        '-WindowStyle', 'Hidden', '-File', watcherPath,
-      ];
-      const launcher =
-        `Start-Process -FilePath 'powershell.exe' -ArgumentList @(${innerArgs.map(psArg).join(',')}) -WindowStyle Hidden`;
-      const child = spawn('powershell.exe', [
-        '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-Command', launcher,
-      ], { stdio: 'ignore', windowsHide: true });
+      const child = spawn(abs, ['/S', '--force-run', `/D=${installDir}`], {
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: true,
+      });
       child.on('error', (error) => {
         spawnError = error;
-        appendMainLog(`静默安装看护进程 spawn 出错：${error.message}`);
+        appendMainLog(`启动安装器出错：${error.message}`);
       });
       child.unref();
-      await new Promise((resolve) => setTimeout(resolve, 400));
+      await new Promise((resolve) => setTimeout(resolve, 500));
       if (spawnError) return { ok: false, error: `启动静默安装失败：${spawnError.message}` };
       appendMainLog(
-        `静默安装已排队：${path.basename(abs)} /S /D=${installDir}（应用退出后由看护进程执行；日志 ${installLog}）`
+        `安装器已启动：${path.basename(abs)} /S /D=${installDir} —— 应用即将退出，` +
+        `安装完成后会自动拉起新版本（约 1 分钟，期间无窗口属正常）`
       );
-      /* NSIS runAfterFinish 会在装完后拉起新版本，这里尽快退出，把安装目录让出来 */
-      setTimeout(() => { app.quit(); }, 400);
+      try {
+        fs.writeFileSync(
+          installLog,
+          `[${new Date().toISOString()}] 安装器已启动：${path.basename(abs)} /S /D=${installDir}\n` +
+          `[${new Date().toISOString()}] 安装器会 taskkill 本进程树后静默安装，装完自动拉起新版\n`,
+          'utf8'
+        );
+      } catch (_) {
+        /* 日志写不了不影响安装 */
+      }
+      /* NSIS 会自己 taskkill 本进程树（含 sidecar），这里主动退出让文件句柄尽早释放 */
+      setTimeout(() => { app.quit(); }, 300);
       return { ok: true, silent: true };
     } catch (error) {
       appendMainLog(`静默安装失败：${error.message}`);

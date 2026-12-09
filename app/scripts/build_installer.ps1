@@ -344,6 +344,26 @@ if ($SkipVerify) {
     if (Test-Path -LiteralPath $VerifyDir) { Remove-Item -LiteralPath $VerifyDir -Recurse -Force }
     New-Item -ItemType Directory -Force -Path $VerifyDir | Out-Null
 
+    # NSIS 静默安装会写桌面/开始菜单快捷方式，指向 -VerifyDir。验证结束卸载后这些 .lnk 会留下
+    # 指向已删除路径（表现为用户桌面/开始菜单图标变成白纸，还会顶掉真实安装的快捷方式——
+    # 2026-12-09 实际踩到）。这里先快照再还原：原来指向哪就还原成哪，原来没有就删掉。
+    $shortcutTargets = @(
+        (Join-Path ([Environment]::GetFolderPath('Desktop')) '舆见 OpinionLens.lnk'),
+        (Join-Path ([Environment]::GetFolderPath('Programs')) '舆见 OpinionLens.lnk')
+    )
+    $shortcutSnapshot = @{}
+    $wsh = $null
+    try { $wsh = New-Object -ComObject WScript.Shell } catch { $wsh = $null }
+    foreach ($lnk in $shortcutTargets) {
+        if (Test-Path -LiteralPath $lnk) {
+            $t = ''
+            if ($wsh) { try { $t = $wsh.CreateShortcut($lnk).TargetPath } catch { $t = '' } }
+            $shortcutSnapshot[$lnk] = $t
+        } else {
+            $shortcutSnapshot[$lnk] = $null
+        }
+    }
+
     # 用 cmd.exe /c（CreateProcess）调用安装包：直接 Start-Process 安装包在未签名/SmartScreen
     # 场景下可能卡住（实测），cmd.exe 方式已验证可用。
     $comspec = $env:ComSpec
@@ -469,6 +489,35 @@ if ($SkipVerify) {
                 Warn ("验证目录清理失败（可手动删除）：{0}" -f $VerifyDir)
             }
         }
+    }
+
+    # 还原桌面/开始菜单快捷方式（见上面安装前的快照）：指向验证目录的一律还原/删除，
+    # 免得留下一堆指向已删除 exe 的白纸图标。
+    if ($wsh) {
+        $restored = 0
+        foreach ($lnk in $shortcutTargets) {
+            $original = if ($shortcutSnapshot.ContainsKey($lnk)) { $shortcutSnapshot[$lnk] } else { $null }
+            $current = ''
+            if (Test-Path -LiteralPath $lnk) {
+                try { $current = $wsh.CreateShortcut($lnk).TargetPath } catch { $current = '' }
+            }
+            $pointsIntoVerify = $current -and $current.StartsWith($VerifyDir, [System.StringComparison]::OrdinalIgnoreCase)
+            if ($pointsIntoVerify) {
+                if ($original -and (Test-Path -LiteralPath $original)) {
+                    $shortcut = $wsh.CreateShortcut($lnk)
+                    $shortcut.TargetPath = $original
+                    $shortcut.WorkingDirectory = Split-Path -Parent $original
+                    $shortcut.IconLocation = "$original,0"
+                    $shortcut.Save()
+                    Note ("快捷方式已还原为原目标：{0} -> {1}" -f (Split-Path -Leaf $lnk), $original)
+                } else {
+                    Remove-Item -LiteralPath $lnk -Force -ErrorAction SilentlyContinue
+                    Note ("已删除验证过程生成的快捷方式：{0}" -f (Split-Path -Leaf $lnk))
+                }
+                $restored++
+            }
+        }
+        if ($restored -eq 0) { Ok '快捷方式无需还原' } else { Ok ("快捷方式已处理 {0} 个" -f $restored) }
     }
 }
 
